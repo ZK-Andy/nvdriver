@@ -790,10 +790,9 @@ def parse_make_dependencies(mm_text: str) -> list[str]:
     """Parse Makefile prerequisite lists from `gcc -M`, decoding escapes.
 
     Joins `\\`-newline continuations first, then splits only on unescaped
-    whitespace. GCC escapes whitespace and `#` with backslashes (halving runs
-    of backslashes only right before those escaped characters) and leaves a
-    backslash before an ordinary character (e.g. `k\\b`) unchanged; `$$` decodes
-    to a literal `$`.
+    whitespace. GCC's Make escaping uses `run - 1` backslashes before an escaped
+    `#` and `run // 2` before escaped whitespace, leaving backslash runs before
+    ordinary characters (e.g. `k\\b`) unchanged; `$$` decodes to literal `$`.
     """
     after_target = re.split(r"(?<!\\):", mm_text, maxsplit=1)[1]
     joined = after_target.replace("\\\n", " ")
@@ -808,9 +807,12 @@ def parse_make_dependencies(mm_text: str) -> list[str]:
                 j += 1
             run = j - i
             nxt = joined[j] if j < len(joined) else ""
-            if nxt and (nxt in " \t#" or nxt.isspace()):
-                # Escaped whitespace (or '#'): halve the backslash run, keep
-                # the literal separator character inside the token.
+            if nxt == "#":
+                cur.append("\\" * (run - 1))
+                cur.append("#")
+                i = j + 1
+            elif nxt and nxt.isspace():
+                # Escaped whitespace: halve the run and keep the literal space.
                 cur.append("\\" * (run // 2))
                 cur.append(nxt)
                 i = j + 1
