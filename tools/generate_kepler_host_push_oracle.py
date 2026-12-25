@@ -784,6 +784,60 @@ def rle_encode(words: list[int]) -> list[tuple[int, int]]:
     return out
 
 
+def parse_make_dependencies(mm_text: str) -> list[str]:
+    """Parse Makefile prerequisite lists from `gcc -M`, decoding `\\` escapes.
+
+    Joins `\\`-newline continuations first, then splits only on unescaped
+    whitespace, decoding `\\ ` -> space, `\\\\` -> backslash, `\\#` -> '#', etc.
+    """
+    after_target = re.split(r"(?<!\\):", mm_text, maxsplit=1)[1]
+    joined = after_target.replace("\\\n", " ")
+    deps: list[str] = []
+    cur: list[str] = []
+    i = 0
+    while i < len(joined):
+        ch = joined[i]
+        if ch == "\\" and i + 1 < len(joined):
+            cur.append(joined[i + 1])
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                deps.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        deps.append("".join(cur))
+    return deps
+
+
+def gcc_default_system_include_dirs(gcc: str) -> list[Path]:
+    """Return GCC's default system include roots (without any -idirafter flags)."""
+    env = {**os.environ, "LC_ALL": "C"}
+    probe = subprocess.run(
+        [gcc, "-E", "-x", "c", "-", "-v"], input="", capture_output=True, text=True,
+        env=env, check=True,
+    ).stderr
+    roots: list[Path] = []
+    in_list = False
+    for line in probe.splitlines():
+        if line.endswith("search starts here:"):
+            in_list = True
+            continue
+        if in_list and line.strip() == "End of search list.":
+            in_list = False
+        elif in_list and line.startswith(" "):
+            # Ignore lines tagged as framework/etc.; standard Linux roots only.
+            p = Path(line.strip())
+            if p.is_absolute():
+                roots.append(p.resolve())
+    if not roots:
+        raise RuntimeError("could not determine GCC system include directories")
+    return roots
+
+
 def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[dict[str, int], list[dict], str, dict[str, tuple[int, int]]]:
     gcc = "/usr/bin/gcc" if Path("/usr/bin/gcc").exists() else shutil.which("gcc")
     if not gcc:
@@ -820,22 +874,32 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[dict[str, int], list
         c_path = Path(tmp) / "oracle.c"
         exe_path = Path(tmp) / "oracle"
         c_path.write_text(c_source, encoding="utf-8")
-        inc_dir = uvm_dir.parent / "common/inc"
-        # Before compiling or executing any native binary, verify that the C
-        # preprocessor's complete user-header dependency set is pinned.
+        inc_dir = (uvm_dir.parent / "common/inc").resolve()
+        uvm_resolved = uvm_dir.resolve()
+        # Use -idirafter (not -I) so <stdio.h>/<stdint.h>/... always come from
+        # system directories and can never be shadowed by the selected tree.
+        dir_flags = ["-idirafter", str(uvm_resolved), "-idirafter", str(inc_dir)]
+
+        # Before compiling or executing any native binary, verify with `gcc -M`
+        # (lists ALL headers, system and user, including nested system-header
+        # includes) that every dependency is either one of our SHA-256-pinned
+        # files or inside a default GCC system include directory.
         mm = subprocess.run(
-            [gcc, "-MM", "-std=gnu11", f"-I{uvm_dir}", f"-I{inc_dir}", str(c_path)],
+            [gcc, "-M", "-std=gnu11", *dir_flags, str(c_path)],
             capture_output=True, text=True, check=True,
         ).stdout
-        deps_text = mm.split(":", 1)[1].replace("\\\n", " ")
-        pinned_paths = {(uvm_dir / rel).resolve() for _, rel, _ in PINNED_FILES}
-        for dep in deps_text.split():
+        sys_inc_roots = gcc_default_system_include_dirs(gcc)
+        pinned_paths = {(uvm_resolved / rel).resolve() for _, rel, _ in PINNED_FILES}
+        for dep in parse_make_dependencies(mm):
             dep_path = Path(dep).resolve()
-            if dep_path != c_path.resolve() and dep_path not in pinned_paths:
+            if dep_path == c_path.resolve() or dep_path in pinned_paths:
+                continue
+            in_selected_tree = dep_path.is_relative_to(uvm_resolved) or dep_path.is_relative_to(inc_dir)
+            if in_selected_tree or not any(dep_path.is_relative_to(root) for root in sys_inc_roots):
                 raise ValueError(f"unpinned C header dependency: {dep_path}")
+
         cmd = [
-            gcc, "-std=gnu11", "-O2",
-            f"-I{uvm_dir}", f"-I{inc_dir}",
+            gcc, "-std=gnu11", "-O2", *dir_flags,
             str(c_path), "-o", str(exe_path),
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True)
