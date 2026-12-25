@@ -19,8 +19,9 @@ Per case the compiled C oracle records:
 Modes:
   default   write src/nvidia/src/uvm/kepler_host_vectors.rs
   --check   regenerate in memory and byte-compare with the committed file;
-            exit 1 on mismatch, exit 2 cleanly (printing reason) if the 470
-            source tree or gcc is absent.
+            excluding only the `// Compiler: ` local gcc version metadata line
+            (all vector/constant data is compared byte-for-byte). Exits 1 on
+            mismatch, 2 cleanly if the 470 source tree or gcc is absent.
 """
 
 from __future__ import annotations
@@ -71,6 +72,38 @@ PINNED_FILES = (
         "kernel/nvidia-uvm/uvm_hal_types.h",
         "uvm_hal_types.h",
         "e084eaabe835a8f4ae2ac7c26bfb8e43d67a3d31c2b5a0c61bd83546bebe81c9",
+    ),
+    # Extracted text-only inputs (uvm_push.h helpers, pushbuffer size macro,
+    # NvOffset_* macros) and all user headers gcc reads (verified via -MM).
+    (
+        "kernel/nvidia-uvm/uvm_push.h",
+        "uvm_push.h",
+        "4561e02be843dddd400393bd6596f0b2f05ba2522aa4e6e805ec7a094f8a1386",
+    ),
+    (
+        "kernel/nvidia-uvm/uvm_pushbuffer.h",
+        "uvm_pushbuffer.h",
+        "3de6c2e601a4375fa4de4e1259eeef983761347f3bbb81b25f1f49c1dba8ee55",
+    ),
+    (
+        "kernel/common/inc/nvgputypes.h",
+        "../common/inc/nvgputypes.h",
+        "06b31482ef8b97bba6ae6c49b2a30ff571ab01378bde00e94cb5945a850521f1",
+    ),
+    (
+        "kernel/common/inc/nvtypes.h",
+        "../common/inc/nvtypes.h",
+        "91f3b596493a00cb44d7f78f760e4a5a3650ac90e680cf41c28541552010dc41",
+    ),
+    (
+        "kernel/common/inc/cpuopsys.h",
+        "../common/inc/cpuopsys.h",
+        "2bea8eedfcbaf73376bb9c3cd2bafd6d73496df481416c026bca465367a9afd2",
+    ),
+    (
+        "kernel/common/inc/xapi-sdk.h",
+        "../common/inc/xapi-sdk.h",
+        "13df2283d093531bbc9024c0e297609cae59e811b6020bd9c7b5074da7023955",
     ),
 )
 
@@ -234,6 +267,8 @@ def locate_uvm_dir(cli_dir: str | None) -> tuple[Path | None, str]:
             and (cand.parent / "common/inc/nvmisc.h").is_file()
             and (cand.parent / "common/inc/nvgputypes.h").is_file()
             and (cand.parent / "common/inc/nvtypes.h").is_file()
+            and (cand.parent / "common/inc/cpuopsys.h").is_file()
+            and (cand.parent / "common/inc/xapi-sdk.h").is_file()
         ):
             return cand.resolve(), ""
     tried = ", ".join(str(c) for c in candidates)
@@ -786,6 +821,18 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[dict[str, int], list
         exe_path = Path(tmp) / "oracle"
         c_path.write_text(c_source, encoding="utf-8")
         inc_dir = uvm_dir.parent / "common/inc"
+        # Before compiling or executing any native binary, verify that the C
+        # preprocessor's complete user-header dependency set is pinned.
+        mm = subprocess.run(
+            [gcc, "-MM", "-std=gnu11", f"-I{uvm_dir}", f"-I{inc_dir}", str(c_path)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        deps_text = mm.split(":", 1)[1].replace("\\\n", " ")
+        pinned_paths = {(uvm_dir / rel).resolve() for _, rel, _ in PINNED_FILES}
+        for dep in deps_text.split():
+            dep_path = Path(dep).resolve()
+            if dep_path != c_path.resolve() and dep_path not in pinned_paths:
+                raise ValueError(f"unpinned C header dependency: {dep_path}")
         cmd = [
             gcc, "-std=gnu11", "-O2",
             f"-I{uvm_dir}", f"-I{inc_dir}",
@@ -970,6 +1017,20 @@ def generate(cli_uvm_dir: str | None) -> str:
     return render_rust(uvm_dir, enums, results, gcc_ver, ranges)
 
 
+COMPILER_LINE_PREFIX = "// Compiler: "
+
+
+def comparable_oracle_text(text: str) -> str:
+    """Exclude only local gcc version provenance from --check comparison.
+
+    Different GCC versions on different hosts must not cause false mismatches
+    when oracle outputs are identical; every other line (constants, hashes,
+    line ranges, and all vector data) is still compared byte-for-byte.
+    """
+    kept = [line for line in text.splitlines() if not line.startswith(COMPILER_LINE_PREFIX)]
+    return "\n".join(kept) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="compare with committed vectors without writing")
@@ -988,7 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
         if not OUTPUT_PATH.exists():
             print(f"MISMATCH: {OUTPUT_PATH} missing", file=sys.stderr)
             return 1
-        if OUTPUT_PATH.read_text(encoding="utf-8") != text:
+        committed = OUTPUT_PATH.read_text(encoding="utf-8")
+        if comparable_oracle_text(committed) != comparable_oracle_text(text):
             print(f"MISMATCH: {OUTPUT_PATH} differs from regenerated oracle output", file=sys.stderr)
             return 1
         print(f"OK: {OUTPUT_PATH.relative_to(REPO_ROOT)} matches gcc C oracle")

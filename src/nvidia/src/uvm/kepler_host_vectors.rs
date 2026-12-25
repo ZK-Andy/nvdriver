@@ -11,6 +11,12 @@
 //   950053bb7eae6cc45ddc27f1f1b17b4b89e25bc6071678a319e4b7f8cd07a661  kernel/nvidia-uvm/cla06f.h
 //   3cb8675977f0c44e0b293fc0fba0b2d09d690e558c573b165341b712ce8aa4ab  kernel/nvidia-uvm/cla16f.h
 //   e084eaabe835a8f4ae2ac7c26bfb8e43d67a3d31c2b5a0c61bd83546bebe81c9  kernel/nvidia-uvm/uvm_hal_types.h
+//   4561e02be843dddd400393bd6596f0b2f05ba2522aa4e6e805ec7a094f8a1386  kernel/nvidia-uvm/uvm_push.h
+//   3de6c2e601a4375fa4de4e1259eeef983761347f3bbb81b25f1f49c1dba8ee55  kernel/nvidia-uvm/uvm_pushbuffer.h
+//   06b31482ef8b97bba6ae6c49b2a30ff571ab01378bde00e94cb5945a850521f1  kernel/common/inc/nvgputypes.h
+//   91f3b596493a00cb44d7f78f760e4a5a3650ac90e680cf41c28541552010dc41  kernel/common/inc/nvtypes.h
+//   2bea8eedfcbaf73376bb9c3cd2bafd6d73496df481416c026bca465367a9afd2  kernel/common/inc/cpuopsys.h
+//   13df2283d093531bbc9024c0e297609cae59e811b6020bd9c7b5074da7023955  kernel/common/inc/xapi-sdk.h
 //
 // uvm_kepler_host.c extracted line ranges (1-based inclusive):
 //   uvm_hal_kepler_host_wait_for_idle_a06f: 32-35

@@ -471,9 +471,13 @@ pub fn access_counter_clear_targeted_unsupported() -> Result<(), NvStatus> {
 ///
 /// Reads `TIME_1` then `TIME_0` then `TIME_1` until the two `TIME_1` reads match
 /// (catches the 4-second high-word wrap-around), returning `TIME_1 << 32 + TIME_0`.
-/// Uses Kepler BAR0 offsets `0x9410` / `0x9400`. The exclusive `&mut io` borrow
-/// orders each MMIO read relative to the next (C uses `rmb()` barriers between
-/// them); read errors from `io` are propagated immediately.
+/// Uses Kepler BAR0 offsets `0x9410` / `0x9400`. This loop requires a backend
+/// whose `RegisterIo::read32` performs ordered, non-speculative device reads in
+/// call order (C interposes `rmb()` barriers between them): the exclusive
+/// `&mut` borrow alone provides no CPU/device read barrier and `RegisterIo`
+/// itself does not state an ordering guarantee. A future live backend must
+/// supply volatile/ordered BAR0 reads before calling this. Read errors from
+/// `io` are propagated immediately.
 pub fn get_time(io: &mut impl RegisterIo) -> Result<u64, NvStatus> {
     loop {
         let time1_first = io.read32(TIME1_BAR0_OFFSET)?;
