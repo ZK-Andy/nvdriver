@@ -790,8 +790,10 @@ def parse_make_dependencies(mm_text: str) -> list[str]:
     """Parse Makefile prerequisite lists from `gcc -M`, decoding escapes.
 
     Joins `\\`-newline continuations first, then splits only on unescaped
-    whitespace, decoding `\\ ` -> space, `\\\\` -> backslash, `\\#` -> '#', etc.,
-    and GCC/Make's `$$` escape -> literal `$`.
+    whitespace. GCC escapes whitespace and `#` with backslashes (halving runs
+    of backslashes only right before those escaped characters) and leaves a
+    backslash before an ordinary character (e.g. `k\\b`) unchanged; `$$` decodes
+    to a literal `$`.
     """
     after_target = re.split(r"(?<!\\):", mm_text, maxsplit=1)[1]
     joined = after_target.replace("\\\n", " ")
@@ -800,9 +802,22 @@ def parse_make_dependencies(mm_text: str) -> list[str]:
     i = 0
     while i < len(joined):
         ch = joined[i]
-        if ch == "\\" and i + 1 < len(joined):
-            cur.append(joined[i + 1])
-            i += 2
+        if ch == "\\":
+            j = i
+            while j < len(joined) and joined[j] == "\\":
+                j += 1
+            run = j - i
+            nxt = joined[j] if j < len(joined) else ""
+            if nxt and (nxt in " \t#" or nxt.isspace()):
+                # Escaped whitespace (or '#'): halve the backslash run, keep
+                # the literal separator character inside the token.
+                cur.append("\\" * (run // 2))
+                cur.append(nxt)
+                i = j + 1
+            else:
+                # Ordinary following char (or end of string): literal run.
+                cur.append("\\" * run)
+                i = j
             continue
         if ch == "$" and i + 1 < len(joined) and joined[i + 1] == "$":
             cur.append("$")
@@ -1117,9 +1132,27 @@ def generate(cli_uvm_dir: str | None) -> str:
     gcc = Path("/usr/bin/gcc")
     if not gcc.exists() and shutil.which("gcc") is None:
         raise FileNotFoundError("gcc not found on system")
-    cases = build_cases()
-    enums, results, gcc_ver, ranges = run_c_oracle(uvm_dir, cases)
-    return render_rust(uvm_dir, enums, results, gcc_ver, ranges)
+
+    # Private (mode 0700) verified snapshot closes the TOCTOU window between
+    # hashing, Python extraction, and gcc dependency scan / compile: neither
+    # Python nor gcc ever reopens the caller-selected directory afterwards.
+    with tempfile.TemporaryDirectory(prefix="kepler_host_src_") as snap_str:
+        snap_uvm = Path(snap_str) / "nvidia-uvm"
+        snap_uvm.mkdir(parents=True)
+        for _, rel, _ in PINNED_FILES:
+            src_p = (uvm_dir / rel).resolve()
+            dst_p = (snap_uvm / rel).resolve()
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_p, dst_p)
+        for label, rel, expected in PINNED_FILES:
+            dst_p = (snap_uvm / rel).resolve()
+            snap_hash = hashlib.sha256(dst_p.read_bytes()).hexdigest()
+            if snap_hash != expected:
+                raise ValueError(f"snapshot SHA-256 mismatch for {label}: {snap_hash}")
+        snap_uvm_resolved = snap_uvm.resolve()
+        cases = build_cases()
+        enums, results, gcc_ver, ranges = run_c_oracle(snap_uvm_resolved, cases)
+        return render_rust(snap_uvm_resolved, enums, results, gcc_ver, ranges)
 
 
 COMPILER_LINE_PREFIX = "// Compiler: "
@@ -1157,14 +1190,16 @@ def main(argv: list[str] | None = None) -> int:
         if not OUTPUT_PATH.exists():
             print(f"MISMATCH: {OUTPUT_PATH} missing", file=sys.stderr)
             return 1
-        committed = OUTPUT_PATH.read_text(encoding="utf-8")
+        with OUTPUT_PATH.open("r", encoding="utf-8", newline="") as fh:
+            committed = fh.read()
         if comparable_oracle_text(committed) != comparable_oracle_text(text):
             print(f"MISMATCH: {OUTPUT_PATH} differs from regenerated oracle output", file=sys.stderr)
             return 1
         print(f"OK: {OUTPUT_PATH.relative_to(REPO_ROOT)} matches gcc C oracle")
         return 0
 
-    OUTPUT_PATH.write_text(text, encoding="utf-8")
+    with OUTPUT_PATH.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
     print(f"Wrote {OUTPUT_PATH.relative_to(REPO_ROOT)} ({len(text.splitlines())} lines)")
     return 0
 
