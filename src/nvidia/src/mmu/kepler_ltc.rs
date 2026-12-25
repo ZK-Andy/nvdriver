@@ -439,9 +439,10 @@ pub const fn ltc_clear_write(mode: u32) -> Option<MmioOp> {
 ///
 /// Returns `None` when `mode` is not 0/1, indices are out of range
 /// (`ltc_idx >= ltc_count` or `lts_idx >= lts_count`), or the address would
-/// overflow u32. A valid mode returns `Some` even when `ltc_count == 0` or
-/// `lts_count == 0` because 470 writes `0x17e8c8` before its loops and runs
-/// zero polls when either count is zero.
+/// overflow u32. `ltc_clear_write` still returns `Some` for a valid mode even
+/// when `ltc_count == 0` or `lts_count == 0` (470 writes `0x17e8c8` before its
+/// loops), while `ltc_clear_poll` returns `None` when either count is zero
+/// because no unit poll runs.
 pub const fn ltc_clear_poll(
     mode: u32,
     ltc_idx: u32,
