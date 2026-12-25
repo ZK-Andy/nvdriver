@@ -92,9 +92,9 @@
 //! - Offsets are named by BAR0 offset (`REG_138000`, `REG_10A040`, `REG_20100`);
 //!   bit semantics come solely from 470 `[A]` above, not from official register
 //!   bit names.
-//! - `0x138000`: repository `git grep -w 0x138000 -- src` has 0 hits, and search
-//!   for `138000` across nouveau `drivers/gpu/drm/nouveau` has 0 hits. No
-//!   nouveau bit-level cross-reference exists.
+//! - `0x138000`: `git grep -w 0x138000 a77ceced4263 -- src` found no matches
+//!   before this module was added. The search for `138000` under
+//!   `drivers/gpu/drm/nouveau` also found no bit-level cross-reference.
 //! - `0x10a040`: nouveau `drivers/gpu/drm/nouveau/nvkm/subdev/devinit/gm200.c`
 //!   lines 165-169 executes DEVINIT on the PMU with `nvkm_wr32(device,
 //!   0x10a040, 0x00005000)` and polls `nvkm_rd32(device, 0x10a040) & 0x00002000`
@@ -103,8 +103,10 @@
 //!   In this repository `gp100_cold_devinit_pio.rs:39` mentions `0x10a040` only
 //!   in a doc comment (no read/write function for it), so this is not a
 //!   duplicate implementation.
-//! - `0x20100`: repository `git grep -w 0x20100 -- src` has 0 hits. GitHub Linux
-//!   code search for `020100` under nouveau matches ~20 files, all GR context
+//! - `0x20100`: `git grep -w 0x20100 a77ceced4263 -- src` found no matches for
+//!   that spelling. `gv100_irq_service.rs` names `0x0002_0100` as `THERM_INTR_0`
+//!   on GV100. GitHub Linux code search for `020100` under nouveau matches
+//!   ~20 files, all GR context
 //!   files (`nvkm/engine/gr/ctxgk104.c`, `ctxgf100.c`, `ctxgk110.c`, etc.) where
 //!   `0x020100` is a byte offset into a GR context memory image, not a BAR0 MMIO
 //!   register access; therefore nouveau has no direct BAR0 `0x20100` access to
