@@ -11,8 +11,9 @@
 //!   is guarded by `shr dx, 5` / `test dx, dx` / `jne` (`0x8990c3`-`0x8990ca`, index 0
 //!   only), then `mov edx, 1` / `shl edx, cl` and `0x8990d9: test edx, 0xfb8000` with
 //!   `0x8990df: je 0x89acc0` jumping away when `(1 << chip_bit) & 0xfb8000` is zero.
-//! - `_nv020698rm` (`st_value = 0x3d2690`, 207 B, `[0x3d2690, 0x3d275a)`; symbol sizes
-//!   from `LC_ALL=C readelf -sW`, instructions from `objdump -dr -M intel`): with
+//! - `_nv020698rm` (`st_value = 0x3d2690`, 207 B, `[0x3d2690, 0x3d275f)`, ending with
+//!   the 5-byte tail `jmp` at `0x3d275a`; symbol sizes from `LC_ALL=C readelf -sW`,
+//!   instructions from `objdump -dr -M intel`): with
 //!   `r15d = unit << 4` (`shl r15d, 4` at `0x3d26b5`) it calls `_nv035988rm` (MMIO read,
 //!   offset in `ecx`, result in `eax`) in this exact order:
 //!   1. `0x280c + unit*0x10` (`lea ecx, [r15+0x280c]` at `0x3d26bd`, call `0x3d26c7`),
