@@ -182,20 +182,22 @@ mod tests {
 
     #[test]
     fn second_application_is_idempotent_and_skips_write() {
-        let inputs = [
-            0x0000_0000,
-            0xffff_ffff,
-            0xdead_beef,
-            0x1234_5abc,
-            0x8000_1000,
-            0x0000_2000,
-            0xbad0_1000,
-        ];
-        for input in inputs {
-            if let Some(MmioOp::Write32 { reg, val }) = kepler_clk_1371c0_op(input) {
-                assert_eq!(reg, CLK_1371C0);
-                assert_eq!(kepler_clk_1371c0_op(val), None);
-            }
+        for (input, val) in [
+            (0x0000_0000, 0x0000_2000),
+            (0xffff_ffff, 0xffff_2fff),
+            (0xdead_beef, 0xdead_2eef),
+            (0x1234_5abc, 0x1234_2abc),
+            (0x8000_1000, 0x8000_2000),
+            (0xbad0_1000, 0xbad0_2000),
+        ] {
+            assert_eq!(
+                kepler_clk_1371c0_op(input),
+                Some(MmioOp::Write32 {
+                    reg: CLK_1371C0,
+                    val,
+                })
+            );
+            assert_eq!(kepler_clk_1371c0_op(val), None);
         }
     }
 }
