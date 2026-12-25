@@ -8,6 +8,13 @@
 //! only plans slot stores and never zeroes or frees a table. Replacing a PDE half leaves
 //! the old child table untouched.
 //!
+//! A PTE table is assumed to be reachable through exactly one PDE half. `build_map_ops`
+//! rejects reusing it under another PDE index, `build_unmap_ops` requires the selected
+//! PDE half to point at it, and `apply_ops` checks a PTE-only plan still has that one
+//! parent reference. The plan carries no PDE index for PTE ops, so a caller that moves
+//! the reference to a different PDE index between build and apply must rebuild the plan;
+//! direct edits to a detached leaf remain available through `install_pte`/`unmap_pte`.
+//!
 //! The two table depths are the 470 UVM depths: `0` is a PDE table and `1` is a PTE
 //! table (`page_table_depth_kepler` returns the leaf depth index `1`, not a level
 //! count). The page sizes are 4 KiB and the mode's big page (`64 KiB` when
@@ -193,6 +200,11 @@ pub enum PageTableError {
     StalePlan,
     /// A partial rollback count is larger than the plan slice.
     InvalidOpCount,
+    /// A plan repeats a `(level, entry_index)` target, so rollback could not restore
+    /// the original value.
+    DuplicateTarget,
+    /// `pde_mut`/`pte_mut` replaced a table with a different depth, page size or mode.
+    MismatchedGeometry,
 }
 
 /// Geometry of one Kepler V1 table: depth, mapping page size and big-page mode.
@@ -346,7 +358,8 @@ impl<'a> KeplerTable<'a> {
 ///
 /// The PTE table's physical address/aperture are caller-supplied metadata for a real
 /// page table allocation; this model never allocates or dereferences it. The PDE table
-/// and PTE table must use the same page size and big-page mode.
+/// and PTE table must use the same depth/page size/big-page mode. `pde_mut`/`pte_mut`
+/// can replace a table, so plan/apply/rollback re-check this geometry before use.
 pub struct KeplerPageTables<'a> {
     pde: KeplerTable<'a>,
     pte: KeplerTable<'a>,
@@ -424,6 +437,19 @@ impl<'a> KeplerPageTables<'a> {
             PTE_LEVEL => Ok(&mut self.pte),
             _ => Err(PageTableError::WrongOpLevel),
         }
+    }
+
+    /// Re-checks the pair after a caller may have replaced a table through
+    /// [`KeplerPageTables::pde_mut`] / [`KeplerPageTables::pte_mut`].
+    fn require_geometry(&self) -> Result<(), PageTableError> {
+        if self.pde.spec.depth != PDE_DEPTH
+            || self.pte.spec.depth != PTE_DEPTH
+            || self.pde.spec.page_size != self.pte.spec.page_size
+            || self.pde.spec.big_128k != self.pte.spec.big_128k
+        {
+            return Err(PageTableError::MismatchedGeometry);
+        }
+        Ok(())
     }
 }
 
@@ -663,6 +689,65 @@ fn is_unmapped(value: u64) -> bool {
         kepler_pte::decode_pte(value),
         Some(kepler_pte::Pte::Unmapped4K | kepler_pte::Pte::UnmappedBig)
     )
+}
+
+/// Counts PDE halves that reference this model's PTE table, optionally ignoring one
+/// expected target half. Used to reject aliasing a PTE table under another PDE index
+/// and to detect a cleared/redirected parent before applying a PTE-only plan.
+fn count_parent_references(
+    tables: &KeplerPageTables<'_>,
+    ignore: Option<(u32, PdeHalfKind)>,
+) -> usize {
+    let target = (tables.pte_phys, tables.pte_aperture);
+    let mut count = 0usize;
+    for (index, bits) in tables.pde.entries().iter().enumerate() {
+        let Some(pde) = kepler_pte::decode_pde(*bits) else {
+            continue;
+        };
+        if let Some(value) = pde.big {
+            if value == target && ignore != Some((index as u32, PdeHalfKind::Big)) {
+                count = count.saturating_add(1);
+            }
+        }
+        if let Some(value) = pde.small {
+            if value == target && ignore != Some((index as u32, PdeHalfKind::Small)) {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+/// Requires the selected PDE half to point at this model's PTE table.
+fn require_parent_pte_table(
+    tables: &KeplerPageTables<'_>,
+    pde_index: u32,
+) -> Result<(), PageTableError> {
+    let bits = read_slot(&tables.pde, pde_index as usize)?;
+    let decoded = kepler_pte::decode_pde(bits).ok_or(PageTableError::InvalidEntry)?;
+    let kind = PdeHalfKind::for_page_size(tables.pte.spec.page_size)?;
+    let existing = match kind {
+        PdeHalfKind::Big => decoded.big,
+        PdeHalfKind::Small => decoded.small,
+    };
+    let target = (tables.pte_phys, tables.pte_aperture);
+    match existing {
+        Some(value) if value == target => Ok(()),
+        _ => Err(PageTableError::PdeConflict),
+    }
+}
+
+/// Rejects a plan that targets the same `(level, entry_index)` twice; rollback could
+/// not restore the original value from such a plan.
+fn reject_duplicate_targets(ops: &[PageTableOp]) -> Result<(), PageTableError> {
+    for (i, op) in ops.iter().enumerate() {
+        for earlier in &ops[..i] {
+            if earlier.level == op.level && earlier.entry_index == op.entry_index {
+                return Err(PageTableError::DuplicateTarget);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads both PDE halves, decoding through `kepler_pte::decode_pde`.
@@ -907,12 +992,17 @@ fn map_page_at(
 /// PDE half already pointing at this PTE table, `n = pages`.
 ///
 /// Any invalid input, alignment/conflict/capacity error leaves both the tables and the
-/// `ops` buffer untouched. No `Vec` is allocated.
+/// `ops` buffer untouched. No `Vec` is allocated. Reusing this PTE table under another
+/// PDE index is refused. When the PDE half already points at this PTE table the plan
+/// has only PTE ops (`n = pages`), so the caller must keep that specific parent link
+/// stable until `apply_ops`; `apply_ops` can verify that the table still has exactly one
+/// parent reference, but cannot recover the intended PDE index from a PTE op alone.
 pub fn build_map_ops(
     tables: &KeplerPageTables<'_>,
     request: MapRequest,
     ops: &mut [PageTableOp],
 ) -> Result<usize, PageTableError> {
+    tables.require_geometry()?;
     let page_size = tables.pte.spec.page_size;
     let pde_index = check_pte_range(tables, request.va, request.pages)?;
     let pde_bits = read_slot(&tables.pde, pde_index as usize)?;
@@ -927,6 +1017,11 @@ pub fn build_map_ops(
         PdeHalfKind::Big => decoded.big,
         PdeHalfKind::Small => decoded.small,
     };
+    // This PTE table may be referenced by only the selected PDE half; reusing it under
+    // another PDE index (or the other half of the same index) would alias unrelated VAs.
+    if count_parent_references(tables, Some((pde_index, half_kind))) != 0 {
+        return Err(PageTableError::PdeConflict);
+    }
     let need_pde_op = match existing {
         None => true,
         Some((phys, aperture)) if phys == pte_half.phys && aperture == pte_half.aperture => false,
@@ -990,14 +1085,21 @@ pub fn build_map_ops(
 ///
 /// Each op writes `unmapped_pte(page_size)` to one PTE slot; `n = pages`. No PDE op is
 /// emitted (470 clears a freed table's parent PDE separately in `put_ptes`). Any error
-/// leaves both tables and `ops` untouched.
+/// leaves both tables and `ops` untouched. The selected PDE half must currently point at
+/// this model's PTE table and be its only reference; an absent, mismatched or aliased
+/// parent is refused. Use `unmap_pte` for a direct edit to a detached leaf.
 pub fn build_unmap_ops(
     tables: &KeplerPageTables<'_>,
     request: UnmapRequest,
     ops: &mut [PageTableOp],
 ) -> Result<usize, PageTableError> {
+    tables.require_geometry()?;
     let page_size = tables.pte.spec.page_size;
-    let _ = check_pte_range(tables, request.va, request.pages)?;
+    let pde_index = check_pte_range(tables, request.va, request.pages)?;
+    require_parent_pte_table(tables, pde_index)?;
+    if count_parent_references(tables, None) != 1 {
+        return Err(PageTableError::PdeConflict);
+    }
     let new_entry = unmapped_for(page_size)?;
     if ops.len() < request.pages {
         return Err(PageTableError::InsufficientCapacity);
@@ -1028,6 +1130,7 @@ fn validate_ops(
     ops: &[PageTableOp],
     expect_new: bool,
 ) -> Result<(), PageTableError> {
+    reject_duplicate_targets(ops)?;
     for op in ops {
         let table = tables.table(op.level)?;
         let current = table
@@ -1050,13 +1153,22 @@ fn validate_ops(
 /// Applies `ops` in forward order after verifying every op against the current table.
 ///
 /// A stale plan (any slot not equal to `old_entry`) or a bad level/index writes
-/// nothing. Plans generated by [`build_map_ops`] / [`build_unmap_ops`] have one op per
-/// distinct slot.
+/// nothing. Duplicate `(level, entry_index)` targets are rejected before writing. For a
+/// PTE-only plan the PTE table must still have exactly one parent PDE reference; a plan
+/// with a PDE op relies on that op's `old_entry` check for the target parent. Plans
+/// generated by [`build_map_ops`] / [`build_unmap_ops`] have one op per distinct slot.
 pub fn apply_ops(
     tables: &mut KeplerPageTables<'_>,
     ops: &[PageTableOp],
 ) -> Result<(), PageTableError> {
+    tables.require_geometry()?;
     validate_ops(tables, ops, false)?;
+    let has_pde_op = ops.iter().any(|op| op.level == PDE_LEVEL);
+    let has_pte_op = ops.iter().any(|op| op.level == PTE_LEVEL);
+    let parent_references = count_parent_references(tables, None);
+    if parent_references > 1 || (!has_pde_op && has_pte_op && parent_references != 1) {
+        return Err(PageTableError::PdeConflict);
+    }
     for op in ops {
         let table = tables.table_mut(op.level)?;
         write_entry(table, op.entry_index, op.new_entry)?;
@@ -1068,12 +1180,14 @@ pub fn apply_ops(
 /// still holds its `new_entry`.
 ///
 /// This is the partial-rollback helper: after applying `ops[..applied]`, pass the same
-/// prefix and count. `applied == 0` is a no-op.
+/// prefix and count. `applied == 0` is a no-op. Rollback restores only the slots listed
+/// in the plan; it does not recreate a parent PDE link that a caller cleared or changed.
 pub fn rollback_ops_prefix(
     tables: &mut KeplerPageTables<'_>,
     ops: &[PageTableOp],
     applied: usize,
 ) -> Result<(), PageTableError> {
+    tables.require_geometry()?;
     if applied > ops.len() {
         return Err(PageTableError::InvalidOpCount);
     }
@@ -2596,5 +2710,234 @@ mod tests {
             .err(),
             Some(PageTableError::InvalidTableLength)
         );
+    }
+
+    #[test]
+    fn apply_rejects_duplicate_target_slots() {
+        let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
+        let mut tables =
+            KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
+                .unwrap();
+        let va = 0x400_0000;
+        install_pte_table_pde(&mut tables, va);
+        let slot = va_index(va, TableSpec::new(PTE_DEPTH, PAGE_4K, false)).unwrap() as usize;
+        let duplicate = [
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 0,
+                new_entry: 1,
+            },
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 0,
+                new_entry: 0x11,
+            },
+        ];
+        let before = snapshot(&tables);
+        assert_eq!(
+            apply_ops(&mut tables, &duplicate),
+            Err(PageTableError::DuplicateTarget)
+        );
+        assert_snapshot(&tables, &before);
+        assert_eq!(
+            rollback_ops(&mut tables, &duplicate),
+            Err(PageTableError::DuplicateTarget)
+        );
+        assert_snapshot(&tables, &before);
+    }
+
+    #[test]
+    fn unmap_plan_requires_parent_pte_table() {
+        let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
+        let mut tables =
+            KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
+                .unwrap();
+        let va = 0x400_0000;
+        let pte_index = va_index(va, TableSpec::new(PTE_DEPTH, PAGE_4K, false)).unwrap() as usize;
+        let spec = pte_spec(MAP_PHYS, Aperture::Video, Protection::ReadWrite, 0);
+        install_pte(tables.pte_mut(), pte_index, spec, false).unwrap();
+        let before = snapshot(&tables);
+        let mut ops = ops_of(1);
+        assert_eq!(
+            build_unmap_ops(&tables, UnmapRequest { va, pages: 1 }, &mut ops),
+            Err(PageTableError::PdeConflict)
+        );
+        assert_snapshot(&tables, &before);
+        assert_ops_sentinel(&ops);
+        // A direct leaf edit remains available when the leaf is detached.
+        assert_eq!(unmap_pte(tables.pte_mut(), pte_index), Ok(pte_bits(spec)));
+
+        install_pte(tables.pte_mut(), pte_index, spec, false).unwrap();
+        let pde_index = va_index(va, TableSpec::new(PDE_DEPTH, PAGE_4K, false)).unwrap() as usize;
+        write_pde_half(
+            tables.pde_mut(),
+            pde_index,
+            PdeHalfKind::Small,
+            PdeHalf {
+                phys: 0x3000_0000,
+                aperture: PTE_APERTURE,
+            },
+            false,
+        )
+        .unwrap();
+        let before_mismatch = snapshot(&tables);
+        let mut mismatch_ops = ops_of(1);
+        assert_eq!(
+            build_unmap_ops(&tables, UnmapRequest { va, pages: 1 }, &mut mismatch_ops),
+            Err(PageTableError::PdeConflict)
+        );
+        assert_snapshot(&tables, &before_mismatch);
+        assert_ops_sentinel(&mismatch_ops);
+
+        write_pde_half(
+            tables.pde_mut(),
+            pde_index,
+            PdeHalfKind::Small,
+            PdeHalf {
+                phys: PTE_PHYS,
+                aperture: PTE_APERTURE,
+            },
+            true,
+        )
+        .unwrap();
+        let mut ok_ops = ops_of(1);
+        let n = build_unmap_ops(&tables, UnmapRequest { va, pages: 1 }, &mut ok_ops).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(ok_ops[0].new_entry, 0);
+    }
+
+    #[test]
+    fn map_plan_rejects_pte_table_alias_under_another_pde_index() {
+        let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
+        let mut tables =
+            KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
+                .unwrap();
+        install_pte_table_pde(&mut tables, 0);
+        let before = snapshot(&tables);
+        let mut ops = ops_of(2);
+        assert_eq!(
+            build_map_ops(
+                &tables,
+                map_request(0x400_1000, 1, MAP_PHYS, false),
+                &mut ops
+            ),
+            Err(PageTableError::PdeConflict)
+        );
+        assert_snapshot(&tables, &before);
+        assert_ops_sentinel(&ops);
+        let mut unmap_ops = ops_of(1);
+        assert_eq!(
+            build_unmap_ops(
+                &tables,
+                UnmapRequest {
+                    va: 0x400_1000,
+                    pages: 1,
+                },
+                &mut unmap_ops
+            ),
+            Err(PageTableError::PdeConflict)
+        );
+        assert_snapshot(&tables, &before);
+        assert_ops_sentinel(&unmap_ops);
+    }
+
+    #[test]
+    fn apply_rejects_cleared_or_redirected_parent_for_pte_only_plan() {
+        let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
+        let mut tables =
+            KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
+                .unwrap();
+        let va = 0x400_0000;
+        install_pte_table_pde(&mut tables, va);
+        let pde_index = va_index(va, TableSpec::new(PDE_DEPTH, PAGE_4K, false)).unwrap() as usize;
+        let mut ops = ops_of(2);
+        let n = build_map_ops(&tables, map_request(va, 2, MAP_PHYS, false), &mut ops).unwrap();
+        assert_eq!(n, 2);
+        clear_pde_half(tables.pde_mut(), pde_index, PdeHalfKind::Small).unwrap();
+        let before_cleared = snapshot(&tables);
+        assert_eq!(
+            apply_ops(&mut tables, &ops[..n]),
+            Err(PageTableError::PdeConflict)
+        );
+        assert_snapshot(&tables, &before_cleared);
+
+        write_pde_half(
+            tables.pde_mut(),
+            pde_index,
+            PdeHalfKind::Small,
+            PdeHalf {
+                phys: PTE_PHYS,
+                aperture: PTE_APERTURE,
+            },
+            false,
+        )
+        .unwrap();
+        let mut ops2 = ops_of(2);
+        let n2 = build_map_ops(&tables, map_request(va, 2, MAP_PHYS, false), &mut ops2).unwrap();
+        assert_eq!(n2, 2);
+        write_pde_half(
+            tables.pde_mut(),
+            pde_index,
+            PdeHalfKind::Small,
+            PdeHalf {
+                phys: 0x3000_0000,
+                aperture: PTE_APERTURE,
+            },
+            true,
+        )
+        .unwrap();
+        let before_redirected = snapshot(&tables);
+        assert_eq!(
+            apply_ops(&mut tables, &ops2[..n2]),
+            Err(PageTableError::PdeConflict)
+        );
+        assert_snapshot(&tables, &before_redirected);
+    }
+
+    #[test]
+    fn plan_and_apply_reject_mismatched_table_geometry() {
+        let mut other_pde = vec_of(16_384, 0);
+        let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
+        let mut tables =
+            KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
+                .unwrap();
+        *tables.pde_mut() =
+            KeplerTable::new(&mut other_pde, TableSpec::new(PDE_DEPTH, PAGE_64K, false)).unwrap();
+        let before = snapshot(&tables);
+        let mut ops = ops_of(1);
+        assert_eq!(
+            build_map_ops(
+                &tables,
+                map_request(0x400_0000, 1, MAP_PHYS, false),
+                &mut ops
+            ),
+            Err(PageTableError::MismatchedGeometry)
+        );
+        assert_snapshot(&tables, &before);
+        assert_ops_sentinel(&ops);
+        assert_eq!(
+            build_unmap_ops(
+                &tables,
+                UnmapRequest {
+                    va: 0x400_0000,
+                    pages: 1,
+                },
+                &mut ops
+            ),
+            Err(PageTableError::MismatchedGeometry)
+        );
+        assert_snapshot(&tables, &before);
+        assert_ops_sentinel(&ops);
+        assert_eq!(
+            apply_ops(&mut tables, &[]),
+            Err(PageTableError::MismatchedGeometry)
+        );
+        assert_eq!(
+            rollback_ops(&mut tables, &[]),
+            Err(PageTableError::MismatchedGeometry)
+        );
+        assert_snapshot(&tables, &before);
     }
 }
