@@ -109,9 +109,10 @@ const fn zbc_index_word(ctrl: u32, index: u32) -> Option<u32> {
 
 /// Kepler CBC clear start (`_nv030633rm` / vtable `+0x1058`): writes masked
 /// `start` to `0x17e8cc`, masked `limit` to `0x17e8d0`, then writes `ctrl | 4`
-/// to `0x17e8c8`. `ctrl` is the value read back from `0x17e8c8` after the first
-/// two writes (470 reads `0x17e8c8` after writing start and limit); it must pass
-/// `readable_u32`. `start`/`limit` are truncated to 17 bits and `start > limit`
+/// to `0x17e8c8`. This pure encoder takes a supplied `ctrl` snapshot, which must
+/// pass `readable_u32`. A live caller matching 470 must write start and limit
+/// first, then read `0x17e8c8` and use only the last encoded write for the RMW.
+/// `start`/`limit` are truncated to 17 bits and `start > limit`
 /// is not rejected, matching 470. Differs from nouveau `gf100_ltc_cbc_clear`,
 /// which writes unmasked `start`/`limit` and stores `4` without RMW.
 pub const fn cbc_clear(ctrl: u32, start: u32, limit: u32) -> Option<[MmioOp; 3]> {
