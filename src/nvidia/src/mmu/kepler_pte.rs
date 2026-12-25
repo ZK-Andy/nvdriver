@@ -25,7 +25,6 @@
 //!
 //! Only builds and decodes values. Nothing here reads or writes a register or a
 //! page table, and nothing calls it yet.
-use crate::gpu::legacy_hal::readable_u32;
 use crate::mmu::{Aperture, Protection};
 
 pub const PAGE_4K: u64 = 1 << 12;
@@ -253,21 +252,15 @@ pub struct Pde {
     pub small: Option<(u64, Aperture)>,
 }
 
-/// Two unreadable 32-bit halves make an unreadable 64-bit entry; reuse the
-/// BAR0 unreadable-word rule rather than defining a second one.
-const fn readable_entry(bits: u64) -> bool {
-    readable_u32(bits as u32) && readable_u32((bits >> 32) as u32)
-}
-
-/// Decodes a PTE value, rejecting unreadable words, invalid apertures, out-of-range
-/// addresses, non-`PITCH` kinds except the reflected form, and any reserved or
-/// inconsistent field. `WRITE_DISABLE` (bit 63, L1/GCC-only in UVM) is accepted
-/// independently of `READ_ONLY` (bit 2), so hardware-only read-only entries such
-/// as the `0x8_1805` the NVS 510 ran decode too.
+/// Decodes a PTE value, rejecting invalid apertures, out-of-range addresses,
+/// non-`PITCH` kinds except the reflected form, and any reserved or inconsistent
+/// field. `WRITE_DISABLE` (bit 63, L1/GCC-only in UVM) is accepted independently
+/// of `READ_ONLY` (bit 2), so hardware-only read-only entries such as the
+/// `0x8_1805` the NVS 510 ran decode too.
+///
+/// Pure value decoding: BAR0 transport read-failure words (`readable_u32`)
+/// belong to the caller's read path, never to address-field validation.
 pub const fn decode_pte(bits: u64) -> Option<Pte> {
-    if !readable_entry(bits) {
-        return None;
-    }
     if bits == 0 {
         return Some(Pte::Unmapped4K);
     }
@@ -342,10 +335,8 @@ const fn pde_half_fields(
 
 /// Decodes one 64-bit PDE value. Re-encoding through `make_pde` checks `SIZE`,
 /// `VOL` and every reserved bit; 470 UVM only asserts on these and continues.
+/// Like `decode_pte`, it checks value structure only, not BAR0 transport words.
 pub const fn decode_pde(bits: u64) -> Option<Pde> {
-    if !readable_entry(bits) {
-        return None;
-    }
     let big = pde_half_fields(bits, bits & 3, ADDRESS_FIELD_SHIFT);
     let small = pde_half_fields(bits, (bits >> 32) & 3, SMALL_ADDRESS_FIELD_SHIFT);
     match make_pde(PDE_DEPTH, big, small) {
@@ -512,7 +503,7 @@ mod tests {
             );
         }
         // ENCRYPTED, LOCK, READ_DISABLE, bad KIND, COMPTAGLINE, stray peer bits
-        // on VID, SYS_NON_COHERENT aperture and unreadable words.
+        // on VID, SYS_NON_COHERENT aperture, and structurally invalid words.
         let valid = make_pte(Aperture::Video, 0x818_0000, Protection::ReadWrite, 0).unwrap();
         for bad in [
             valid | PTE_ENCRYPTED,
@@ -527,6 +518,54 @@ mod tests {
         ] {
             assert_eq!(decode_pte(bad), None, "bad word {bad:#x}");
         }
+    }
+
+    #[test]
+    fn bar0_bad_prefix_address_values_still_round_trip() {
+        let phys = 0xba_d000_0000u64;
+        assert_eq!(
+            make_pte(Aperture::SystemCoherent, phys, Protection::ReadWrite, 0),
+            Some(0x0000_0005_bad0_0001)
+        );
+        assert_eq!(
+            decode_pte(0x0000_0005_bad0_0001),
+            Some(Pte::Mapped {
+                aperture: Aperture::SystemCoherent,
+                phys,
+                protection: Protection::ReadWrite,
+                cached: false,
+                privileged: false,
+            })
+        );
+        for (big, small, expected) in [
+            (
+                Some((phys, Aperture::SystemCoherent)),
+                None,
+                Pde {
+                    big: Some((phys, Aperture::SystemCoherent)),
+                    small: None,
+                },
+            ),
+            (
+                None,
+                Some((phys, Aperture::SystemCoherent)),
+                Pde {
+                    big: None,
+                    small: Some((phys, Aperture::SystemCoherent)),
+                },
+            ),
+        ] {
+            let bits = make_pde(PDE_DEPTH, big, small).unwrap();
+            assert_eq!(decode_pde(bits), Some(expected));
+        }
+        assert_eq!(
+            make_pde(PDE_DEPTH, Some((phys, Aperture::SystemCoherent)), None),
+            Some(0x0000_0008_bad0_0002)
+        );
+        assert_eq!(
+            make_pde(PDE_DEPTH, None, Some((phys, Aperture::SystemCoherent))),
+            Some(0xbad0_0006_0000_0000)
+        );
     }
 
     /// `[O]` Words the NVS 510 (GK107) MMU accepted and rejected in
@@ -649,7 +688,7 @@ mod tests {
             })
         );
         // PDE_SIZE != FULL, VOL without an aperture, invalid aperture=3,
-        // unreadable halves.
+        // or structurally invalid words.
         for bad in [
             valid | (1 << 2),
             valid ^ PDE_VOL_BIG,
