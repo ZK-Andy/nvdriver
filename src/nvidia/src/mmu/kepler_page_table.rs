@@ -207,6 +207,26 @@ pub enum PageTableError {
     MismatchedGeometry,
 }
 
+/// An error from [`apply_ops`] or rollback together with how many ops completed
+/// before the failure, so the caller always knows the exact state to recover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanProgressError {
+    /// The reason the operation stopped.
+    pub error: PageTableError,
+    /// For [`apply_ops`]: number of ops from `ops[0]` already applied. Recover with
+    /// `rollback_ops_prefix(tables, ops, err.completed)`.
+    ///
+    /// For [`rollback_ops_prefix`]: number of ops already rolled back from the end of
+    /// `ops[..applied]` in reverse order. The still-applied remaining prefix is
+    /// `ops[..applied - err.completed]`, so resuming with
+    /// `rollback_ops_prefix(tables, ops, applied - err.completed)` continues it.
+    pub completed: usize,
+}
+
+const fn progress_err(error: PageTableError, completed: usize) -> PlanProgressError {
+    PlanProgressError { error, completed }
+}
+
 /// Geometry of one Kepler V1 table: depth, mapping page size and big-page mode.
 ///
 /// `page_size` is always the page size being mapped (`4 KiB` or the mode's big page),
@@ -1144,11 +1164,11 @@ fn current_entry(
 /// Applies `ops` in forward order, validating and writing one op at a time.
 ///
 /// A stale op (current value not equal to `old_entry`) or a bad level/index returns an
-/// error at that op; earlier ops in the plan have already been written, so use
-/// [`rollback_ops_prefix`] with the number of applied ops. Repeated targets are allowed
-/// when each op's `old_entry` matches the value left by the previous op (a sequential
-/// update of one slot); an inconsistent duplicate fails at the later op with
-/// `StalePlan`.
+/// error with [`PlanProgressError::completed`] equal to the number of ops already
+/// applied; roll back that prefix with `rollback_ops_prefix(tables, ops, err.completed)`.
+/// Repeated targets are allowed when each op's `old_entry` matches the value left by
+/// the previous op (a sequential update of one slot); an inconsistent duplicate fails
+/// at the later op with `StalePlan`.
 ///
 /// The parent reference count is tracked in op order. A PDE op that would leave more
 /// than one reference to this model's PTE table is rejected before it is written; a PTE
@@ -1157,13 +1177,16 @@ fn current_entry(
 pub fn apply_ops(
     tables: &mut KeplerPageTables<'_>,
     ops: &[PageTableOp],
-) -> Result<(), PageTableError> {
-    tables.require_geometry()?;
+) -> Result<(), PlanProgressError> {
+    tables
+        .require_geometry()
+        .map_err(|error| progress_err(error, 0))?;
     let mut parent_refs = count_parent_references(tables, None);
-    for op in ops {
-        let current = current_entry(tables, op.level, op.entry_index)?;
+    for (completed, op) in ops.iter().enumerate() {
+        let current = current_entry(tables, op.level, op.entry_index)
+            .map_err(|error| progress_err(error, completed))?;
         if current != op.old_entry {
-            return Err(PageTableError::StalePlan);
+            return Err(progress_err(PageTableError::StalePlan, completed));
         }
         if op.level == PDE_LEVEL {
             let target = (tables.pte_phys, tables.pte_aperture);
@@ -1171,45 +1194,57 @@ pub fn apply_ops(
             let new_refs = pde_entry_references(op.new_entry, target);
             let next = parent_refs
                 .checked_sub(old_refs)
-                .ok_or(PageTableError::PdeConflict)?
+                .ok_or_else(|| progress_err(PageTableError::PdeConflict, completed))?
                 .checked_add(new_refs)
-                .ok_or(PageTableError::PdeConflict)?;
+                .ok_or_else(|| progress_err(PageTableError::PdeConflict, completed))?;
             if next > 1 {
-                return Err(PageTableError::PdeConflict);
+                return Err(progress_err(PageTableError::PdeConflict, completed));
             }
             parent_refs = next;
         } else if parent_refs != 1 {
-            return Err(PageTableError::PdeConflict);
+            return Err(progress_err(PageTableError::PdeConflict, completed));
         }
-        let table = tables.table_mut(op.level)?;
-        write_entry(table, op.entry_index, op.new_entry)?;
+        let table = tables
+            .table_mut(op.level)
+            .map_err(|error| progress_err(error, completed))?;
+        write_entry(table, op.entry_index, op.new_entry)
+            .map_err(|error| progress_err(error, completed))?;
     }
     Ok(())
 }
 
 /// Restores the first `applied` ops in strict reverse order, validating and writing one
-/// op at a time.
+/// op at a time, reporting the number of ops rolled back on failure.
 ///
 /// This is the partial-rollback helper: after applying `ops[..applied]`, pass the same
 /// prefix and count. `applied == 0` is a no-op. Rollback restores only the slots listed
 /// in the plan; it does not recreate a parent PDE link that a caller cleared or changed.
-/// A stale op returns `StalePlan` at that op, leaving earlier reverse writes in place.
+/// On `Err(err)` (`StalePlan` or a bad level/index), `err.completed` ops have already
+/// been rolled back from the tail of `ops[..applied]`; the remaining prefix to roll
+/// back is `ops[..applied - err.completed]`, so calling
+/// `rollback_ops_prefix(tables, ops, applied - err.completed)` resumes it.
 pub fn rollback_ops_prefix(
     tables: &mut KeplerPageTables<'_>,
     ops: &[PageTableOp],
     applied: usize,
-) -> Result<(), PageTableError> {
-    tables.require_geometry()?;
+) -> Result<(), PlanProgressError> {
+    tables
+        .require_geometry()
+        .map_err(|error| progress_err(error, 0))?;
     if applied > ops.len() {
-        return Err(PageTableError::InvalidOpCount);
+        return Err(progress_err(PageTableError::InvalidOpCount, 0));
     }
-    for op in ops[..applied].iter().rev() {
-        let current = current_entry(tables, op.level, op.entry_index)?;
+    for (completed, op) in ops[..applied].iter().rev().enumerate() {
+        let current = current_entry(tables, op.level, op.entry_index)
+            .map_err(|error| progress_err(error, completed))?;
         if current != op.new_entry {
-            return Err(PageTableError::StalePlan);
+            return Err(progress_err(PageTableError::StalePlan, completed));
         }
-        let table = tables.table_mut(op.level)?;
-        write_entry(table, op.entry_index, op.old_entry)?;
+        let table = tables
+            .table_mut(op.level)
+            .map_err(|error| progress_err(error, completed))?;
+        write_entry(table, op.entry_index, op.old_entry)
+            .map_err(|error| progress_err(error, completed))?;
     }
     Ok(())
 }
@@ -1219,7 +1254,7 @@ pub fn rollback_ops_prefix(
 pub fn rollback_ops(
     tables: &mut KeplerPageTables<'_>,
     ops: &[PageTableOp],
-) -> Result<(), PageTableError> {
+) -> Result<(), PlanProgressError> {
     rollback_ops_prefix(tables, ops, ops.len())
 }
 
@@ -2533,7 +2568,7 @@ mod tests {
         let mutated = snapshot(&tables);
         assert_eq!(
             apply_ops(&mut tables, &ops[..n]),
-            Err(PageTableError::StalePlan)
+            Err(progress_err(PageTableError::StalePlan, 0))
         );
         assert_snapshot(&tables, &mutated);
 
@@ -2556,7 +2591,7 @@ mod tests {
         let mutated2 = snapshot(&tables2);
         assert_eq!(
             rollback_ops(&mut tables2, &ops2[..n2]),
-            Err(PageTableError::StalePlan)
+            Err(progress_err(PageTableError::StalePlan, 0))
         );
         assert_snapshot(&tables2, &mutated2);
 
@@ -2569,15 +2604,15 @@ mod tests {
         let before = snapshot(&tables2);
         assert_eq!(
             apply_ops(&mut tables2, &[bad_level]),
-            Err(PageTableError::WrongOpLevel)
+            Err(progress_err(PageTableError::WrongOpLevel, 0))
         );
         assert_eq!(
             rollback_ops(&mut tables2, &[bad_level]),
-            Err(PageTableError::WrongOpLevel)
+            Err(progress_err(PageTableError::WrongOpLevel, 0))
         );
         assert_eq!(
             rollback_ops_prefix(&mut tables2, &ops2[..n2], n2 + 1),
-            Err(PageTableError::InvalidOpCount)
+            Err(progress_err(PageTableError::InvalidOpCount, 0))
         );
         assert_snapshot(&tables2, &before);
 
@@ -2589,7 +2624,7 @@ mod tests {
         };
         assert_eq!(
             apply_ops(&mut tables2, &[out_of_range]),
-            Err(PageTableError::EntryIndexOutOfRange)
+            Err(progress_err(PageTableError::EntryIndexOutOfRange, 0))
         );
         assert_snapshot(&tables2, &before);
     }
@@ -2756,12 +2791,10 @@ mod tests {
             },
         ];
         let before = snapshot(&tables);
-        assert_eq!(
-            apply_ops(&mut tables, &duplicate),
-            Err(PageTableError::StalePlan)
-        );
+        let err = apply_ops(&mut tables, &duplicate).unwrap_err();
+        assert_eq!(err, progress_err(PageTableError::StalePlan, 1));
         assert_eq!(tables.pte().entries()[slot], 1);
-        rollback_ops_prefix(&mut tables, &duplicate, 1).unwrap();
+        rollback_ops_prefix(&mut tables, &duplicate, err.completed).unwrap();
         assert_snapshot(&tables, &before);
 
         let chained = [
@@ -2798,12 +2831,10 @@ mod tests {
         let replacement = pte_spec(0x3000_0000, Aperture::Video, Protection::ReadWrite, 0);
         install_pte(tables.pte_mut(), ops[1].entry_index, replacement, true).unwrap();
         let mutated = snapshot(&tables);
-        assert_eq!(
-            apply_ops(&mut tables, &ops[..n]),
-            Err(PageTableError::StalePlan)
-        );
+        let err = apply_ops(&mut tables, &ops[..n]).unwrap_err();
+        assert_eq!(err, progress_err(PageTableError::StalePlan, 1));
         assert_eq!(tables.pte().entries()[ops[0].entry_index], ops[0].new_entry);
-        rollback_ops_prefix(&mut tables, &ops, 1).unwrap();
+        rollback_ops_prefix(&mut tables, &ops, err.completed).unwrap();
         assert_snapshot(&tables, &mutated);
     }
 
@@ -2833,7 +2864,7 @@ mod tests {
         let before = snapshot(&tables);
         assert_eq!(
             rollback_ops(&mut tables, &duplicate),
-            Err(PageTableError::StalePlan)
+            Err(progress_err(PageTableError::StalePlan, 0))
         );
         assert_snapshot(&tables, &before);
     }
@@ -2949,7 +2980,7 @@ mod tests {
         let before_cleared = snapshot(&tables);
         assert_eq!(
             apply_ops(&mut tables, &ops[..n]),
-            Err(PageTableError::PdeConflict)
+            Err(progress_err(PageTableError::PdeConflict, 0))
         );
         assert_snapshot(&tables, &before_cleared);
 
@@ -2981,7 +3012,7 @@ mod tests {
         let before_redirected = snapshot(&tables);
         assert_eq!(
             apply_ops(&mut tables, &ops2[..n2]),
-            Err(PageTableError::PdeConflict)
+            Err(progress_err(PageTableError::PdeConflict, 0))
         );
         assert_snapshot(&tables, &before_redirected);
     }
@@ -3022,11 +3053,11 @@ mod tests {
         assert_ops_sentinel(&ops);
         assert_eq!(
             apply_ops(&mut tables, &[]),
-            Err(PageTableError::MismatchedGeometry)
+            Err(progress_err(PageTableError::MismatchedGeometry, 0))
         );
         assert_eq!(
             rollback_ops(&mut tables, &[]),
-            Err(PageTableError::MismatchedGeometry)
+            Err(progress_err(PageTableError::MismatchedGeometry, 0))
         );
         assert_snapshot(&tables, &before);
     }
@@ -3052,7 +3083,7 @@ mod tests {
         let after_a = snapshot(&tables);
         assert_eq!(
             apply_ops(&mut tables, &ops_b[..n_b]),
-            Err(PageTableError::PdeConflict)
+            Err(progress_err(PageTableError::PdeConflict, 0))
         );
         assert_snapshot(&tables, &after_a);
 
@@ -3061,5 +3092,97 @@ mod tests {
         assert_eq!(apply_ops(&mut tables, &ops_b[..n_b]), Ok(()));
         rollback_ops(&mut tables, &ops_b[..n_b]).unwrap();
         assert_snapshot(&tables, &empty);
+    }
+
+    #[test]
+    fn incremental_errors_report_completed_progress_for_resume() {
+        let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
+        let mut tables =
+            KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
+                .unwrap();
+        let va = 0x400_0000;
+        install_pte_table_pde(&mut tables, va);
+        let slot = va_index(va, TableSpec::new(PTE_DEPTH, PAGE_4K, false)).unwrap() as usize;
+        let plan = [
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 0,
+                new_entry: 1,
+            },
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 0,
+                new_entry: 0x11,
+            },
+        ];
+
+        // Initial slot 0: first op applies, second fails -> completed == 1.
+        let initial0 = snapshot(&tables);
+        let err0 = apply_ops(&mut tables, &plan).unwrap_err();
+        assert_eq!(err0, progress_err(PageTableError::StalePlan, 1));
+        rollback_ops_prefix(&mut tables, &plan, err0.completed).unwrap();
+        assert_snapshot(&tables, &initial0);
+
+        // Initial slot 1: first op fails immediately -> completed == 0.
+        fill_entries(tables.pte_mut(), slot, 1, 1).unwrap();
+        let initial1 = snapshot(&tables);
+        let err1 = apply_ops(&mut tables, &plan).unwrap_err();
+        assert_eq!(err1, progress_err(PageTableError::StalePlan, 0));
+        rollback_ops_prefix(&mut tables, &plan, err1.completed).unwrap();
+        assert_snapshot(&tables, &initial1);
+
+        // Resume a partially completed reverse rollback:
+        // ops[..3] currently applied (slot == 4). First reverse pass undoes op2 (4 -> 77)
+        // and then fails on op1 because 77 != 2.
+        let chain = [
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 0,
+                new_entry: 1,
+            },
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 1,
+                new_entry: 2,
+            },
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 2,
+                new_entry: 77,
+            },
+        ];
+        // Apply 0 -> 1 -> 2 -> 4 so all three ops are in the applied prefix.
+        let clean_chain = [
+            chain[0],
+            chain[1],
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 2,
+                new_entry: 4,
+            },
+        ];
+        fill_entries(tables.pte_mut(), slot, 1, 0).unwrap();
+        apply_ops(&mut tables, &clean_chain).unwrap();
+        assert_eq!(tables.pte().entries()[slot], 4);
+
+        // First reverse step restores old_entry 99, leaving slot != op1.new_entry (2).
+        let mut failing_chain = clean_chain;
+        failing_chain[2].old_entry = 99;
+        let rb_err = rollback_ops_prefix(&mut tables, &failing_chain, 3).unwrap_err();
+        assert_eq!(rb_err, progress_err(PageTableError::StalePlan, 1));
+        assert_eq!(tables.pte().entries()[slot], 99);
+
+        // Restore external interference to the value op1 expects, then resume remaining prefix.
+        fill_entries(tables.pte_mut(), slot, 1, 2).unwrap();
+        let remaining = 3 - rb_err.completed;
+        assert_eq!(remaining, 2);
+        rollback_ops_prefix(&mut tables, &failing_chain, remaining).unwrap();
+        assert_eq!(tables.pte().entries()[slot], 0);
     }
 }
