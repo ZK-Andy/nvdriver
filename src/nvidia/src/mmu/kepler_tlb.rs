@@ -142,7 +142,8 @@ impl PollState {
 
 /// Exact `_nv022120rm` (`0x100cb8`) value word: `shr r8, 0xc`, `shl r8d, 4` on
 /// `u64` `pdb_phys`, `or` with `(pdb_flags << 1) & 2` (`add eax, eax; and eax, 2`).
-/// Bits above bit 43 of `pdb_phys` do not fit the 32-bit MMIO word and drop out.
+/// Only address bits 12..39 of `pdb_phys` fit the 32-bit MMIO word; bits 40 and
+/// above (and offset bits 0..11) drop out.
 pub const fn pdb_word(pdb_phys: u64, pdb_flags: u32) -> u32 {
     (((pdb_phys >> 12) as u32) << 4) | ((pdb_flags & 1) << 1)
 }
@@ -182,12 +183,12 @@ pub const fn trigger_poll_mmio(trigger: u32) -> [MmioOp; 2] {
 }
 
 /// Fixed-capacity trace of one TLB invalidate (`pdb_write` optional when
-/// `ALL_PDB` is set, followed by `trigger_poll_mmio`). Only `ops[..len]` is part
-/// of the trace; read it with `as_slice`.
+/// `ALL_PDB` is set, followed by `trigger_poll_mmio`). Read the trace with
+/// `as_slice` (or `ops[..len]` inside this crate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlbInvalidateOps {
     pub ops: [MmioOp; 3],
-    pub len: usize,
+    len: usize,
 }
 
 impl TlbInvalidateOps {
@@ -270,7 +271,10 @@ mod tests {
         assert_eq!(pdb_word(0x802_0000, 2), 0x0008_0200);
         assert_eq!(pdb_word(0x802_0000, u32::MAX), 0x0008_0202);
         assert_eq!(pdb_word(u64::MAX, 1), 0xffff_fff2);
-        // Bit 44 of pdb_phys is bit 32 of (addr >> 12), dropped by 32-bit shl r8d.
+        // Bit 39 is the highest address bit kept; bit 40 shifts into bit 32 and drops.
+        assert_eq!(pdb_word(1u64 << 39, 0), 0x8000_0000);
+        assert_eq!(pdb_word(1u64 << 40, 0), 0);
+        // Bit 44 also drops out.
         assert_eq!(pdb_word((1u64 << 44) | 0x1234_5000, 0), 0x0012_3450);
         assert_eq!(
             pdb_write(0x802_0000, 1),
