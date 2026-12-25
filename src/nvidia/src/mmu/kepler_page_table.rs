@@ -10,12 +10,12 @@
 //!
 //! A PTE table is assumed to be reachable through exactly one PDE half. `build_map_ops`
 //! rejects reusing it under another PDE index, `build_unmap_ops` requires the selected
-//! PDE half to point at it, and `apply_ops` checks the prospective parent count after
-//! the plan's PDE ops: a plan that would leave more than one reference is rejected, and
-//! a plan with PTE ops must leave exactly one. The plan carries no PDE index for PTE
-//! ops, so a caller that moves the reference to a different PDE index between build and
-//! apply must rebuild the plan; direct edits to a detached leaf remain available
-//! through `install_pte`/`unmap_pte`.
+//! PDE half to point at it, and `apply_ops` tracks the parent count in op order: a PDE
+//! op that would leave more than one reference is rejected before it is written, and a
+//! PTE op requires exactly one current parent reference. The plan carries no PDE index
+//! for PTE ops, so a caller that moves the reference to a different PDE index between
+//! build and apply must rebuild the plan; direct edits to a detached leaf remain
+//! available through `install_pte`/`unmap_pte`.
 //!
 //! The two table depths are the 470 UVM depths: `0` is a PDE table and `1` is a PTE
 //! table (`page_table_depth_kepler` returns the leaf depth index `1`, not a level
@@ -159,8 +159,9 @@ pub const PTE_LEVEL: u8 = 1;
 
 /// Why a page-table edit, plan or rollback was refused.
 ///
-/// Every refusal is reported before a write; callers never get a partial edit from a
-/// rejected single-entry operation, a rejected plan build, or a rejected plan apply.
+/// Single-entry operations and plan builders report before a write. `apply_ops` and
+/// `rollback_ops_prefix` validate and write one op at a time, so a later refusal can
+/// leave earlier ops applied; callers roll back the applied prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageTableError {
     /// Depth was not 0 (PDE) or 1 (PTE).
@@ -202,9 +203,6 @@ pub enum PageTableError {
     StalePlan,
     /// A partial rollback count is larger than the plan slice.
     InvalidOpCount,
-    /// A plan repeats a `(level, entry_index)` target, so rollback could not restore
-    /// the original value.
-    DuplicateTarget,
     /// `pde_mut`/`pte_mut` replaced a table with a different depth, page size or mode.
     MismatchedGeometry,
 }
@@ -736,30 +734,6 @@ fn pde_entry_references(bits: u64, target: (u64, Aperture)) -> usize {
     }
 }
 
-/// Counts parent references after applying every PDE op in `ops`; PTE ops do not
-/// change the parent link.
-fn prospective_parent_references(
-    tables: &KeplerPageTables<'_>,
-    ops: &[PageTableOp],
-) -> Result<usize, PageTableError> {
-    let target = (tables.pte_phys, tables.pte_aperture);
-    let mut count = count_parent_references(tables, None);
-    for op in ops {
-        if op.level != PDE_LEVEL {
-            continue;
-        }
-        let old_refs = pde_entry_references(op.old_entry, target);
-        let new_refs = pde_entry_references(op.new_entry, target);
-        count = count
-            .checked_sub(old_refs)
-            .ok_or(PageTableError::PdeConflict)?;
-        count = count
-            .checked_add(new_refs)
-            .ok_or(PageTableError::PdeConflict)?;
-    }
-    Ok(count)
-}
-
 /// Requires the selected PDE half to point at this model's PTE table.
 fn require_parent_pte_table(
     tables: &KeplerPageTables<'_>,
@@ -777,19 +751,6 @@ fn require_parent_pte_table(
         Some(value) if value == target => Ok(()),
         _ => Err(PageTableError::PdeConflict),
     }
-}
-
-/// Rejects a plan that targets the same `(level, entry_index)` twice; rollback could
-/// not restore the original value from such a plan.
-fn reject_duplicate_targets(ops: &[PageTableOp]) -> Result<(), PageTableError> {
-    for (i, op) in ops.iter().enumerate() {
-        for earlier in &ops[..i] {
-            if earlier.level == op.level && earlier.entry_index == op.entry_index {
-                return Err(PageTableError::DuplicateTarget);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Reads both PDE halves, decoding through `kepler_pte::decode_pde`.
@@ -1167,67 +1128,72 @@ pub fn build_unmap_ops(
     Ok(n)
 }
 
-fn validate_ops(
+fn current_entry(
     tables: &KeplerPageTables<'_>,
-    ops: &[PageTableOp],
-    expect_new: bool,
-) -> Result<(), PageTableError> {
-    reject_duplicate_targets(ops)?;
-    for op in ops {
-        let table = tables.table(op.level)?;
-        let current = table
-            .entries
-            .get(op.entry_index)
-            .copied()
-            .ok_or(PageTableError::EntryIndexOutOfRange)?;
-        let expected = if expect_new {
-            op.new_entry
-        } else {
-            op.old_entry
-        };
-        if current != expected {
-            return Err(PageTableError::StalePlan);
-        }
-    }
-    Ok(())
+    level: u8,
+    index: usize,
+) -> Result<u64, PageTableError> {
+    let table = tables.table(level)?;
+    table
+        .entries
+        .get(index)
+        .copied()
+        .ok_or(PageTableError::EntryIndexOutOfRange)
 }
 
-/// Applies `ops` in forward order after verifying every op against the current table.
+/// Applies `ops` in forward order, validating and writing one op at a time.
 ///
-/// A stale plan (any slot not equal to `old_entry`) or a bad level/index writes
-/// nothing. Duplicate `(level, entry_index)` targets are rejected before writing. For a
-/// plan with PTE ops, the prospective parent count after the plan's PDE writes must be
-/// exactly one; a plan without PTE ops may leave zero or one reference, but never more
-/// than one. This rejects two independently built fresh plans that would alias the same
-/// PTE table under two PDE indices. Plans generated by [`build_map_ops`] /
-/// [`build_unmap_ops`] have one op per distinct slot.
+/// A stale op (current value not equal to `old_entry`) or a bad level/index returns an
+/// error at that op; earlier ops in the plan have already been written, so use
+/// [`rollback_ops_prefix`] with the number of applied ops. Repeated targets are allowed
+/// when each op's `old_entry` matches the value left by the previous op (a sequential
+/// update of one slot); an inconsistent duplicate fails at the later op with
+/// `StalePlan`.
+///
+/// The parent reference count is tracked in op order. A PDE op that would leave more
+/// than one reference to this model's PTE table is rejected before it is written; a PTE
+/// op requires exactly one current parent reference. This rejects two independently
+/// built fresh plans that would alias the same PTE table under two PDE indices.
 pub fn apply_ops(
     tables: &mut KeplerPageTables<'_>,
     ops: &[PageTableOp],
 ) -> Result<(), PageTableError> {
     tables.require_geometry()?;
-    validate_ops(tables, ops, false)?;
-    if ops.is_empty() {
-        return Ok(());
-    }
-    let has_pte_op = ops.iter().any(|op| op.level == PTE_LEVEL);
-    let prospective = prospective_parent_references(tables, ops)?;
-    if prospective > 1 || (has_pte_op && prospective != 1) {
-        return Err(PageTableError::PdeConflict);
-    }
+    let mut parent_refs = count_parent_references(tables, None);
     for op in ops {
+        let current = current_entry(tables, op.level, op.entry_index)?;
+        if current != op.old_entry {
+            return Err(PageTableError::StalePlan);
+        }
+        if op.level == PDE_LEVEL {
+            let target = (tables.pte_phys, tables.pte_aperture);
+            let old_refs = pde_entry_references(op.old_entry, target);
+            let new_refs = pde_entry_references(op.new_entry, target);
+            let next = parent_refs
+                .checked_sub(old_refs)
+                .ok_or(PageTableError::PdeConflict)?
+                .checked_add(new_refs)
+                .ok_or(PageTableError::PdeConflict)?;
+            if next > 1 {
+                return Err(PageTableError::PdeConflict);
+            }
+            parent_refs = next;
+        } else if parent_refs != 1 {
+            return Err(PageTableError::PdeConflict);
+        }
         let table = tables.table_mut(op.level)?;
         write_entry(table, op.entry_index, op.new_entry)?;
     }
     Ok(())
 }
 
-/// Restores the first `applied` ops in strict reverse order after verifying each slot
-/// still holds its `new_entry`.
+/// Restores the first `applied` ops in strict reverse order, validating and writing one
+/// op at a time.
 ///
 /// This is the partial-rollback helper: after applying `ops[..applied]`, pass the same
 /// prefix and count. `applied == 0` is a no-op. Rollback restores only the slots listed
 /// in the plan; it does not recreate a parent PDE link that a caller cleared or changed.
+/// A stale op returns `StalePlan` at that op, leaving earlier reverse writes in place.
 pub fn rollback_ops_prefix(
     tables: &mut KeplerPageTables<'_>,
     ops: &[PageTableOp],
@@ -1237,9 +1203,11 @@ pub fn rollback_ops_prefix(
     if applied > ops.len() {
         return Err(PageTableError::InvalidOpCount);
     }
-    let prefix = &ops[..applied];
-    validate_ops(tables, prefix, true)?;
-    for op in prefix.iter().rev() {
+    for op in ops[..applied].iter().rev() {
+        let current = current_entry(tables, op.level, op.entry_index)?;
+        if current != op.new_entry {
+            return Err(PageTableError::StalePlan);
+        }
         let table = tables.table_mut(op.level)?;
         write_entry(table, op.entry_index, op.old_entry)?;
     }
@@ -2578,7 +2546,13 @@ mod tests {
         let n2 = build_map_ops(&tables2, map_request(va, 3, MAP_PHYS, false), &mut ops2).unwrap();
         assert_eq!(n2, 3);
         apply_ops(&mut tables2, &ops2[..n2]).unwrap();
-        install_pte(tables2.pte_mut(), ops2[1].entry_index, replacement, true).unwrap();
+        install_pte(
+            tables2.pte_mut(),
+            ops2[n2 - 1].entry_index,
+            replacement,
+            true,
+        )
+        .unwrap();
         let mutated2 = snapshot(&tables2);
         assert_eq!(
             rollback_ops(&mut tables2, &ops2[..n2]),
@@ -2759,7 +2733,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_rejects_duplicate_target_slots() {
+    fn apply_handles_repeated_target_slots_sequentially() {
         let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
         let mut tables =
             KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
@@ -2784,12 +2758,82 @@ mod tests {
         let before = snapshot(&tables);
         assert_eq!(
             apply_ops(&mut tables, &duplicate),
-            Err(PageTableError::DuplicateTarget)
+            Err(PageTableError::StalePlan)
         );
+        assert_eq!(tables.pte().entries()[slot], 1);
+        rollback_ops_prefix(&mut tables, &duplicate, 1).unwrap();
         assert_snapshot(&tables, &before);
+
+        let chained = [
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 0,
+                new_entry: 1,
+            },
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 1,
+                new_entry: 0x11,
+            },
+        ];
+        assert_eq!(apply_ops(&mut tables, &chained), Ok(()));
+        assert_eq!(tables.pte().entries()[slot], 0x11);
+        rollback_ops(&mut tables, &chained).unwrap();
+        assert_snapshot(&tables, &before);
+    }
+
+    #[test]
+    fn apply_mid_plan_stale_failure_can_roll_back_prefix() {
+        let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
+        let mut tables =
+            KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
+                .unwrap();
+        let va = 0x400_0000;
+        install_pte_table_pde(&mut tables, va);
+        let mut ops = ops_of(3);
+        let n = build_map_ops(&tables, map_request(va, 3, MAP_PHYS, false), &mut ops).unwrap();
+        assert_eq!(n, 3);
+        let replacement = pte_spec(0x3000_0000, Aperture::Video, Protection::ReadWrite, 0);
+        install_pte(tables.pte_mut(), ops[1].entry_index, replacement, true).unwrap();
+        let mutated = snapshot(&tables);
+        assert_eq!(
+            apply_ops(&mut tables, &ops[..n]),
+            Err(PageTableError::StalePlan)
+        );
+        assert_eq!(tables.pte().entries()[ops[0].entry_index], ops[0].new_entry);
+        rollback_ops_prefix(&mut tables, &ops, 1).unwrap();
+        assert_snapshot(&tables, &mutated);
+    }
+
+    #[test]
+    fn rollback_rejects_duplicate_targets_after_stale_plan() {
+        let (mut pde, mut pte) = buffers(PAGE_4K, false, 0);
+        let mut tables =
+            KeplerPageTables::new(&mut pde, &mut pte, PAGE_4K, false, PTE_PHYS, PTE_APERTURE)
+                .unwrap();
+        let va = 0x400_0000;
+        install_pte_table_pde(&mut tables, va);
+        let slot = va_index(va, TableSpec::new(PTE_DEPTH, PAGE_4K, false)).unwrap() as usize;
+        let duplicate = [
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 0,
+                new_entry: 1,
+            },
+            PageTableOp {
+                level: PTE_LEVEL,
+                entry_index: slot,
+                old_entry: 0,
+                new_entry: 0x11,
+            },
+        ];
+        let before = snapshot(&tables);
         assert_eq!(
             rollback_ops(&mut tables, &duplicate),
-            Err(PageTableError::DuplicateTarget)
+            Err(PageTableError::StalePlan)
         );
         assert_snapshot(&tables, &before);
     }
