@@ -286,48 +286,87 @@ def extract_override_branches(
             for s in succ[b]:
                 pred[s].append(b)
 
-        # Propagate integer `word_sel` labels (0 = word 0 of chip_bit, 1 = word 1)
-        # on the basic-block graph. Labels originate at `shr r16,5` + `cmp r16,1`
-        # or `test r16,r16` blocks and only flow to successor blocks whose
-        # labeled predecessors agree (pure graph label propagation).
-        ws_label: dict[int, int] = {}
-        for k in range(len(body) - 3):
-            m = re.match(r"^shr\s+([a-z0-9]+),0x5$", body[k]["text"])
+        # Selector registers: any register that receives `w10 >> 5` (field +0x10)
+        # through a `shr r,5`. Field +0x12 has its own selector and is not included.
+        ws_regs: set[str] = set()
+        for k, x in enumerate(body):
+            m = re.match(r"^shr\s+([a-z0-9]+),0x5$", x["text"])
             if not m:
                 continue
-            r = m.group(1)
-            for q in range(k + 1, min(len(body) - 1, k + 6)):
-                tq = body[q]["text"]
-                if (
-                    tq.startswith("cmp")
-                    and tq.endswith(",0x1")
-                    and body[q + 1]["text"].startswith(("je ", "jne "))
-                ):
-                    op = body[q + 1]["text"].split()[0]
-                    nxt_addr = body[q + 2]["addr"]
-                    tgt = int(body[q + 1]["text"].split()[1], 16)
-                    if op == "jne" and nxt_addr in idx_of:
-                        ws_label[block_of[idx_of[nxt_addr]]] = 1
-                    if op == "je" and tgt in idx_of:
-                        ws_label[block_of[idx_of[tgt]]] = 1
+            field = None
+            for j in range(k - 1, max(-1, k - 9), -1):
+                fm = re.search(
+                    r"movzx\s+[a-z0-9]+,WORD PTR \[[a-z0-9]+\+(0x10|0x12)\]",
+                    body[j]["text"],
+                )
+                if fm:
+                    field = fm.group(1)
                     break
-                if (
-                    tq.startswith("test")
-                    and len(tq.split()) > 1
-                    and tq.split()[1].split(",")[0] == r
-                    and body[q + 1]["text"].startswith("jne ")
-                ):
-                    nxt_addr = body[q + 2]["addr"]
-                    if nxt_addr in idx_of:
-                        ws_label[block_of[idx_of[nxt_addr]]] = 0
-                    break
+            if field == "0x10":
+                ws_regs.add(m.group(1))
+
+        # Propagate integer `word_sel` labels (0 = word 0 of chip_bit, 1 = word 1)
+        # on the basic-block graph. Labels originate at selector tests on those
+        # registers (`test r,r` -> word 0; `cmp r,1` / `sub r,1` -> word 1).
+        # A block holding such a test does not pass its own label to its
+        # successors; each successor gets only the outcome label proven by the
+        # test. A block that never receives a label stays unresolved and is not
+        # attributed to GK10x chip bits.
+        ws_label: dict[int, int] = {}
+        ws_kill: set[int] = set()
+
+        def source_label(block: int, value: int) -> None:
+            if block in ws_kill:
+                return
+            prev = ws_label.get(block)
+            if prev is None:
+                ws_label[block] = value
+            elif prev != value:
+                del ws_label[block]
+                ws_kill.add(block)
+
+        for q in range(len(body) - 2):
+            tq = body[q]["text"]
+            branch = body[q + 1]["text"]
+            if not branch.startswith(("je ", "jne ")):
+                continue
+            op = branch.split()[0]
+            tgt = int(branch.split()[1], 16)
+            fall = body[q + 2]["addr"]
+            parts = tq.split()
+            if len(parts) < 2:
+                continue
+            ops = parts[1].split(",")
+            if tq.startswith("test"):
+                if len(ops) != 2 or ops[0] != ops[1] or ops[0] not in ws_regs:
+                    continue
+                ws_kill.add(block_of[q])
+                if op == "jne" and fall in idx_of:
+                    source_label(block_of[idx_of[fall]], 0)
+                elif op == "je" and tgt in idx_of:
+                    source_label(block_of[idx_of[tgt]], 0)
+            elif (
+                (tq.startswith("cmp") and tq.endswith(",0x1"))
+                or (tq.startswith("sub") and tq.endswith(",0x1"))
+            ):
+                if len(ops) != 2 or ops[0] not in ws_regs:
+                    continue
+                ws_kill.add(block_of[q])
+                if op == "je" and tgt in idx_of:
+                    source_label(block_of[idx_of[tgt]], 1)
+                elif op == "jne" and fall in idx_of:
+                    source_label(block_of[idx_of[fall]], 1)
         changed = True
         while changed:
             changed = False
             for b in range(nb):
-                if b in ws_label:
+                if b in ws_label or b in ws_kill:
                     continue
-                known = [ws_label[p] for p in pred[b] if p in ws_label]
+                known = [
+                    ws_label[p]
+                    for p in pred[b]
+                    if p in ws_label and p not in ws_kill
+                ]
                 if known and all(v == known[0] for v in known):
                     ws_label[b] = known[0]
                     changed = True
@@ -375,7 +414,8 @@ def extract_override_branches(
                         so = 0x12
                     elif so is None:
                         so = 0x10
-                    ws = ws_label.get(block_of[gk], 0) if so == 0x10 else 0
+                    # An unresolved word selector is not attributable (never default to word 0).
+                    ws = ws_label.get(block_of[gk]) if so == 0x10 else 0
                     return mask, so, ws
             return None
 
@@ -581,6 +621,7 @@ def render_rust(common: list[dict], branches: list[dict], cmp_imm: list[int]) ->
     add("//! mask `0x38000` (`bits 15, 16, 17`) admitted by that single local mask under")
     add("//! `w10` word-0 / `w12 = 2`; `chip_bits == 0` means this local guard branch does")
     add("//! not positively admit those bits (or could not be reduced to one local mask).")
+    add("//! A branch whose `w10` word selector is unresolved is never attributed.")
     add("//! Local branch candidates are not a whole-function single-path proof: callers")
     add("//! must treat per-chip results as candidate branch records. Slots with no")
     add("//! matching branch for a chip return an empty iterator / `None` (not filled")
@@ -789,6 +830,67 @@ def render_rust(common: list[dict], branches: list[dict], cmp_imm: list[int]) ->
     add("        }")
     add("    }")
     add("")
+    add('    #[test]')
+    add('    fn word_one_gate_is_not_attributed_to_gk10x() {')
+    add('        // Each record sits on a word-1 path (selector 1) with a word-1 mask.')
+    add('        let word_one_branches = [')
+    add('            (0x300_u16, "_nv003108rm", 0x8a2fff_u64),')
+    add('            (0x370_u16, "_nv003088rm", 0x78b351_u64),')
+    add('            (0x398_u16, "_nv003108rm", 0x8a4560_u64),')
+    add('            (0x4d8_u16, "_nv003106rm", 0x8927c1_u64),')
+    add('            (0x4e0_u16, "_nv003106rm", 0x893c19_u64),')
+    add('            (0x4e8_u16, "_nv003106rm", 0x8927d6_u64),')
+    add('            (0x500_u16, "_nv003108rm", 0x8a3946_u64),')
+    add('            (0x510_u16, "_nv003108rm", 0x8a3a7f_u64),')
+    add('            (0x5d0_u16, "_nv003106rm", 0x892c89_u64),')
+    add('            (0x630_u16, "_nv003106rm", 0x89386e_u64),')
+    add('            (0x638_u16, "_nv003106rm", 0x893883_u64),')
+    add('            (0x640_u16, "_nv003084rm", 0x783ad1_u64),')
+    add('            (0x7b8_u16, "_nv003084rm", 0x783b49_u64),')
+    add('            (0x840_u16, "_nv003084rm", 0x783aa6_u64),')
+    add('            (0x968_u16, "_nv003107rm", 0x896676_u64),')
+    add('            (0x970_u16, "_nv003107rm", 0x89668b_u64),')
+    add('            (0x978_u16, "_nv003107rm", 0x8966a0_u64),')
+    add('            (0xd38_u16, "_nv003060rm", 0x8cef89_u64),')
+    add('            (0xd40_u16, "_nv003060rm", 0x8d15b9_u64),')
+    add('            (0xd48_u16, "_nv003060rm", 0x8cef9e_u64),')
+    add('            (0xd80_u16, "_nv003060rm", 0x8d085a_u64),')
+    add('            (0xd98_u16, "_nv003060rm", 0x8d15e1_u64),')
+    add('            (0xe20_u16, "_nv003060rm", 0x8cf287_u64),')
+    add('            (0xf00_u16, "_nv003060rm", 0x8d0ed1_u64),')
+    add('            (0xf60_u16, "_nv003060rm", 0x8d0a51_u64),')
+    add('            (0xf70_u16, "_nv003060rm", 0x8d08b9_u64),')
+    add('            (0xfb0_u16, "_nv003060rm", 0x8d0fa2_u64),')
+    add('        ];')
+    add('        for (slot, installer, site) in word_one_branches {')
+    add('            let mut found = false;')
+    add('            for entry in find_override_slots(slot) {')
+    add('                if entry.branch_site == site {')
+    add('                    assert!(same(entry.installer, installer));')
+    add('                    assert_eq!(entry.gate_mask, 0x23ebe43f);')
+    add('                    assert_eq!(entry.chip_bits, 0);')
+    add('                    found = true;')
+    add('                }')
+    add('            }')
+    add('            assert!(found, "missing word-1 branch record");')
+    add('        }')
+    add('        // These slots previously gained a GK10x candidate only from a word-1 branch.')
+    add('        let word_one_only = [')
+    add('            (0x398_u16, "_nv020973rm"),')
+    add('            (0x500_u16, "_nv021059rm"),')
+    add('            (0x640_u16, "_nv013944rm"),')
+    add('            (0x978_u16, "_nv020774rm"),')
+    add('            (0xe20_u16, "_nv024907rm"),')
+    add('        ];')
+    add('        for (slot, symbol) in word_one_only {')
+    add('            for chip_mask in [GK104_CHIP_MASK, GK106_CHIP_MASK, GK107_CHIP_MASK] {')
+    add('                let found = find_chip_override_slots(slot, chip_mask)')
+    add('                    .any(|entry| same(entry.symbol, symbol));')
+    add('                assert!(!found, "word-1 branch attributed to GK10x");')
+    add('            }')
+    add('        }')
+    add('    }')
+    add('')
     add("    #[test]")
     add("    fn override_branch_uniqueness_and_symbol_shape() {")
     add("        assert!(!KEPLER_OVERRIDE_SLOTS.is_empty());")
