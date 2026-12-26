@@ -156,10 +156,39 @@ EXPECTED_COUNTS = {
 }
 
 HANDLER_RE = re.compile(r"^_nv(\d+)rm$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class GenerationError(RuntimeError):
     """The catalogue does not have the shape this generator expects."""
+
+
+def require_u32(value: object, what: str) -> int:
+    """A catalogue scalar that is rendered as a Rust `u32` literal."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise GenerationError(f"{what} is not an integer: {value!r}")
+    if not 0 <= value <= 0xFFFF_FFFF:
+        raise GenerationError(f"{what} is outside u32: {value!r}")
+    return value
+
+
+def source_identity(data: dict) -> tuple[str, int]:
+    """The decoded-binary identity, validated before it enters Rust text.
+
+    The catalogue is metadata-only input, but its `source` object is rendered
+    into comments and constants.  Validate both fields strictly so an
+    untrusted catalogue cannot smuggle Rust (or a comment break) into the
+    generated driver source or make the size literal malformed.
+    """
+    source = data.get("source")
+    if not isinstance(source, dict):
+        raise GenerationError("source is not an object")
+    sha256 = source.get("sha256")
+    if not isinstance(sha256, str) or SHA256_RE.fullmatch(sha256) is None:
+        raise GenerationError(
+            f"source.sha256 is not 64 lowercase hex digits: {sha256!r}")
+    size = require_u32(source.get("size"), "source.size")
+    return sha256, size
 
 
 def handler_number(symbol: object) -> int:
@@ -189,6 +218,7 @@ def load_catalogue(path: pathlib.Path) -> tuple[dict, str, str]:
         got = counts.get(key)
         if got != want:
             raise GenerationError(f"counts[{key!r}] = {got}, expected {want}")
+    source_identity(data)
     return data, digest, raw.decode("utf-8", "replace")
 
 
@@ -315,7 +345,7 @@ def render(data: dict, input_sha256: str) -> str:
     methods = tables["methods"]
     external = tables["external"]
     by_id = tables["by_id"]
-    source = data["source"]
+    source_sha256, source_size = source_identity(data)
 
     lines: list[str] = []
     add = lines.append
@@ -328,7 +358,7 @@ def render(data: dict, input_sha256: str) -> str:
     add("//! `analysis/closed-driver-470/tools/decode_rmapi_tables.py` and committed as")
     add("//! `analysis/closed-driver-470/evidence/Kepler470RmControlCatalogue.json`;")
     add(f"//! that JSON has SHA-256 `{input_sha256}` and the decoded `nvidia.ko` has")
-    add(f"//! SHA-256 `{source['sha256']}` ({source['size']} bytes).")
+    add(f"//! SHA-256 `{source_sha256}` ({source_size} bytes).")
     add("//!")
     add("//! Regenerate with `python3 tools/generate_kepler470_rm_tables.py`;")
     add("//! `--check` compares the committed file against a fresh render and needs")
@@ -352,10 +382,10 @@ def render(data: dict, input_sha256: str) -> str:
     add("")
     add("/// SHA-256 of the 470.256.02 `nvidia.ko` the catalogue was decoded from.")
     add("pub const SOURCE_KO_SHA256: &str =")
-    add(f"    \"{source['sha256']}\";")
+    add(f"    \"{source_sha256}\";")
     add("")
     add("/// Size in bytes of that `nvidia.ko`.")
-    add(f"pub const SOURCE_KO_SIZE: u32 = {source['size']};")
+    add(f"pub const SOURCE_KO_SIZE: u32 = {source_size};")
     add("")
     add("/// One `NVOC_EXPORTED_METHOD_DEF` of the 470.256.02 RM control catalogue.")
     add("#[derive(Clone, Copy, Debug, PartialEq, Eq)]")
