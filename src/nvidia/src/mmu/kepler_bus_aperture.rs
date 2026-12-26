@@ -527,8 +527,8 @@ enum MapPass1End {
 
 /// Offline port of `busMapFbAperture_GK104` (`_nv013959rm`, slot `0x2a0`).
 ///
-/// Returns `Ok(())` on 470 `NV_OK` and `Err(NvStatus(code))` on the exact 470
-/// nonzero `eax` status. `arg5_out` models the pointed-to `u64` at `arg5` (`r8`).
+/// Returns `Ok(NvStatus)` for the executed 470 status (both zero and nonzero);
+/// outer `Err` is reserved for provider failures (none on this non-MMIO path). `arg5_out` models the pointed-to `u64` at `arg5` (`r8`).
 /// `io` is accepted for a uniform harness: 470 `_nv013959rm` issues no direct
 /// `_nv035988rm`/`_nv035993rm` MMIO calls in its own body.
 pub fn bus_map_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
@@ -538,7 +538,7 @@ pub fn bus_map_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
     bus: &KeplerBusState,
     args: &MapFbApertureArgs,
     arg5_out: &mut u64,
-) -> Result<(), NvStatus> {
+) -> Result<NvStatus, NvStatus> {
     let arg1 = args.dev;
     let saved_lock = hal.nv023551rm(arg1);
     let mut flags = args.flags;
@@ -626,6 +626,10 @@ pub fn bus_map_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
                     break 'pass1 MapPass1End::Failed(status);
                 }
             }
+            // Stock parity (AGENTS.md §1): 470 `0xd6003` is raw bytes
+            // `41 0b 9d f4 0c 00 00` = `or ebx, DWORD PTR [r13+0xcf4]`, and pass 2
+            // `0xd61c5` (`0f a3 c3`) tests `bt ebx, eax` on the same field.
+            // Do not rewrite as `1 << cf4`; stock's raw OR is preserved here.
             ebx_acc |= hal.dev_cf4(cur_dev);
         }
         if local_1c == 0 {
@@ -642,13 +646,13 @@ pub fn bus_map_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
         MapPass1End::SingleSuccess => {
             hal.nv023631rm(arg1, 0, 0, 0, LABEL_MAP);
             hal.nv023635rm(arg1, u32::from(saved_lock));
-            Ok(())
+            Ok(NvStatus(NV_OK))
         }
         MapPass1End::ExhaustedSuccess => {
             hal.nv023635rm(arg1, 1);
             hal.nv023631rm(arg1, 1, 0, 0, LABEL_MAP);
             hal.nv023635rm(arg1, u32::from(saved_lock));
-            Ok(())
+            Ok(NvStatus(NV_OK))
         }
         MapPass1End::Failed(err_status) => {
             if local_1c != 0 {
@@ -714,7 +718,7 @@ pub fn bus_map_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
                 hal.nv023635rm(arg1, 1);
             }
             hal.nv023631rm(arg1, 1, 0, 0, LABEL_MAP);
-            Err(NvStatus(err_status))
+            Ok(NvStatus(err_status))
         }
     }
 }
@@ -728,7 +732,7 @@ pub fn bus_unmap_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
     hal: &mut H,
     dev_state: &KeplerDeviceState,
     args: &UnmapFbApertureArgs,
-) -> Result<(), NvStatus> {
+) -> Result<NvStatus, NvStatus> {
     let arg1 = args.dev;
     let saved_lock = hal.nv023551rm(arg1);
     if args.arg3 == 0 {
@@ -796,7 +800,7 @@ pub fn bus_unmap_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
                 let cf4 = hal.dev_cf4(cur_dev);
                 hal.log_nv032177rm(MODULE_LOG_TAG, 0x1213_1200, cf4 as u64, aligned);
                 hal.nv023635rm(arg1, u32::from(saved_lock));
-                return Err(NvStatus(status));
+                return Ok(NvStatus(status));
             }
         }
         if loop_flag == 0 {
@@ -817,7 +821,29 @@ pub fn bus_unmap_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
         hal.nv023631rm(arg1, 0, 0, 0, LABEL_UNMAP);
     }
     hal.nv023635rm(arg1, u32::from(saved_lock));
-    Ok(())
+    Ok(NvStatus(NV_OK))
+}
+
+/// Offline `RegisterIo` adapter write helper: on a provider write error, attempt
+/// to restore the saved window selector via the closing slot `0x478` (`first_480`)
+/// while preserving the original transport `Err(NvStatus)` for the caller.
+/// 470's `_nv035993rm` path is void and never takes this offline provider branch.
+fn inst_write_restore_window<B: RegisterIo, H: BusApertureHal>(
+    io: &mut B,
+    hal: &mut H,
+    arg1: ObjHandle,
+    tbl: ObjHandle,
+    first_480: u64,
+    reg: u32,
+    val: u32,
+) -> Result<(), NvStatus> {
+    match io.write32(reg, val) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = hal.inst_slot_478(arg1, tbl, first_480);
+            Err(e)
+        }
+    }
 }
 
 /// Scalar parameters of `busInitInstBlk_GK104` (`arg4` is also the memdesc token).
@@ -844,7 +870,9 @@ pub struct InitInstBlkArgs {
 /// MMIO divergence boundary (offline adapter): 470's `_nv035993rm` fans writes
 /// out to GPUs in the group and discards write status. Here each write goes to
 /// `RegisterIo::write32` in the exact 470 register/value order and a transport
-/// `Err` aborts early via `?` (writes already issued are not rolled back).
+/// outer provider `Err` after `inst_write_restore_window` restores the saved
+/// selector via slot `0x478` (already issued data writes are not undone). Inner
+/// `Ok(NvStatus)` always carries 470/executed statuses.
 pub fn bus_init_instblk_gk104<B: RegisterIo, H: BusApertureHal>(
     io: &mut B,
     hal: &mut H,
@@ -853,7 +881,7 @@ pub fn bus_init_instblk_gk104<B: RegisterIo, H: BusApertureHal>(
     info: &KeplerBusInfo,
     memdesc: &KeplerMemDesc,
     args: &InitInstBlkArgs,
-) -> Result<(), NvStatus> {
+) -> Result<NvStatus, NvStatus> {
     let arg1 = args.dev;
     let arg3 = args.arg3;
     if arg3 != 0 {
@@ -896,7 +924,7 @@ pub fn bus_init_instblk_gk104<B: RegisterIo, H: BusApertureHal>(
                     // return 0x1a without iterating remaining GPUs.
                     hal.nv023635rm(arg1, loop_flag);
                     hal.nv023631rm(arg1, loop_flag, 0, 0, LABEL_INSTBLK);
-                    return Err(NvStatus(NV_ERR_INSUFFICIENT_RESOURCES));
+                    return Ok(NvStatus(NV_ERR_INSUFFICIENT_RESOURCES));
                 }
                 hal.inst_sub_slot_2f8(cur_dev, tbl, map_h, args.arg4, args.arg5, args.arg6);
                 hal.nv029622rm(cur_dev, arg3, 1);
@@ -916,18 +944,15 @@ pub fn bus_init_instblk_gk104<B: RegisterIo, H: BusApertureHal>(
             break;
         }
         hal.nv023631rm(arg1, loop_flag, 0, 0, LABEL_INSTBLK);
-        return Ok(());
+        return Ok(NvStatus(NV_OK));
     }
 
     // arg3 == NULL path (d16e8).
     let tbl = bus.hal_table_170;
     if bus.flag_8d7 != 0 {
         let st = hal.inst_slot_690(arg1, tbl, args.arg4, args.arg5, args.arg6, 0);
-        return if st == NV_OK {
-            Ok(())
-        } else {
-            Err(NvStatus(st))
-        };
+        // Executed NVIDIA status (even nonzero such as 0xffff) is the inner value.
+        return Ok(NvStatus(st));
     }
 
     let first_480 = hal.inst_slot_480(arg1, tbl);
@@ -935,35 +960,64 @@ pub fn bus_init_instblk_gk104<B: RegisterIo, H: BusApertureHal>(
     if st1 != NV_OK {
         hal.log_nv032177rm(MODULE_LOG_TAG, 0x0389_1000, st1 as u64, 0);
         hal.trace_nv031509rm(st1);
-        return Err(NvStatus(st1));
+        return Ok(NvStatus(st1));
     }
 
     let second_480 = hal.inst_slot_480(arg1, tbl);
     let ebx = (info.field_e38 as u32).wrapping_sub(second_480 as u32);
 
     // Exact 470 write order: 0x208, 0x20c, 0x204, 0x200.
-    io.write32(ebx.wrapping_add(0x700208), (args.arg5 as u32) | 0xfff)?;
-    io.write32(
+    inst_write_restore_window(
+        io,
+        hal,
+        arg1,
+        tbl,
+        first_480,
+        ebx.wrapping_add(0x700208),
+        (args.arg5 as u32) | 0xfff,
+    )?;
+    inst_write_restore_window(
+        io,
+        hal,
+        arg1,
+        tbl,
+        first_480,
         ebx.wrapping_add(0x70020c),
         ((args.arg5 >> 32) & 0xff) as u32,
     )?;
     let phys_hi = hal.nv029580rm(args.arg4, 1, 0);
-    io.write32(ebx.wrapping_add(0x700204), ((phys_hi >> 32) & 0xff) as u32)?;
+    inst_write_restore_window(
+        io,
+        hal,
+        arg1,
+        tbl,
+        first_480,
+        ebx.wrapping_add(0x700204),
+        ((phys_hi >> 32) & 0xff) as u32,
+    )?;
 
     let ap_bits = nv021954rm_model(hal, memdesc);
     let volatile = nv029590rm_model(hal, memdesc);
     let phys_lo = hal.nv029580rm(args.arg4, 1, 0);
     let word_200 = (((phys_lo >> 12) << 12) as u32) | ((u32::from(volatile)) << 2) | (ap_bits & 3);
-    io.write32(ebx.wrapping_add(0x700200), word_200)?;
+    inst_write_restore_window(
+        io,
+        hal,
+        arg1,
+        tbl,
+        first_480,
+        ebx.wrapping_add(0x700200),
+        word_200,
+    )?;
 
     let st2 = hal.inst_slot_478(arg1, tbl, first_480);
     if st2 != NV_OK {
         // No rollback of the four register writes on second slot-0x478 failure.
         hal.log_nv032177rm(MODULE_LOG_TAG, 0x0396_1000, st2 as u64, 0);
         hal.trace_nv031509rm(st2);
-        return Err(NvStatus(st2));
+        return Ok(NvStatus(st2));
     }
-    Ok(())
+    Ok(NvStatus(NV_OK))
 }
 
 /// `desc = [obj + 0x20]` scalar bitfield parameters used by the four template RMW
@@ -1144,8 +1198,16 @@ pub trait BusApertureRmHal: BusApertureHal {
         s38: &mut u64,
         out: &mut Bar1DvsrOut,
     ) -> u32;
-    /// `bus_hal` slot `0x2c0` rollback: `rdi=dev, rsi=bus_hal, edx=bar_idx`. Return ignored.
-    fn bar1_slot_2c0(&mut self, dev: ObjHandle, bus_hal: ObjHandle, bar_idx: u32);
+    /// `bus_hal` slot `0x2c0` rollback (`_nv013800rm`): `rdi=dev, rsi=bus_hal, edx=bar_idx`.
+    /// Inside 470 it loads `rsi = [entry+0x18]`, calls free slot `0x78` and stores `0`
+    /// to `[entry+0x18]` (`0xd29c7`). `slot_18` models that in/out `+0x18` handle.
+    fn bar1_slot_2c0(
+        &mut self,
+        dev: ObjHandle,
+        bus_hal: ObjHandle,
+        bar_idx: u32,
+        slot_18: &mut ObjHandle,
+    );
     /// `[[cur + 0x1fb0] + 0x170]` slot `0x518`: `rdi=cur, rsi=table`. Return ignored.
     fn bar1_slot_518(&mut self, cur: ObjHandle, table: ObjHandle);
     /// `[[dev + 0x1f28] + 0x170]` table pointer for first `slot 0x2a8` (`rsi`).
@@ -1272,7 +1334,7 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
     bus_a38: &[ObjHandle],
     bus_a50: &[ObjHandle],
     args: &UpdateRmApertureArgs,
-) -> Result<(), NvStatus> {
+) -> Result<NvStatus, NvStatus> {
     let dev = args.dev;
     let flags = args.flags;
 
@@ -1288,10 +1350,10 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
     let len = args.len;
     if len == 0 || (len & 0xfff) != 0 {
         hal.log_nv032177rm(MODULE_LOG_TAG, 0x10a6_2000, len, 0);
-        return Err(NvStatus(NV_ERR_INVALID_ARGUMENT));
+        return Ok(NvStatus(NV_ERR_INVALID_ARGUMENT));
     }
     if flags & 2 != 0 && flags & 4 == 0 {
-        return Ok(());
+        return Ok(NvStatus(NV_OK));
     }
 
     let start_va = args.req_addr & !0xfffu64;
@@ -1319,7 +1381,7 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
     if st_attach != NV_OK {
         hal.log_nv032177rm(MODULE_LOG_TAG, 0x10c3_1000, st_attach as u64, 0);
         hal.trace_nv031509rm(st_attach);
-        return Err(NvStatus(st_attach));
+        return Ok(NvStatus(st_attach));
     }
 
     let mut slot58_val = 0u64;
@@ -1336,7 +1398,7 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
         if slot.field_ea0 == 0 {
             hal.log_nv032177rm(MODULE_LOG_TAG, 0x10d8_0000, 0, 0);
             // `_nv031513rm(4)` is a 2-byte `repz ret` no-op.
-            return Err(NvStatus(NV_ERR_INVALID_ARGUMENT));
+            return Ok(NvStatus(NV_ERR_INVALID_ARGUMENT));
         }
         let node_fmt = hal.nv031149rm(obj.field_08, 0xc);
         let key = hal.update_iface_slot_260(dev, args.arg3);
@@ -1423,7 +1485,7 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
                 // 0x338 failure returns immediately WITHOUT clearing tree attach.
                 hal.log_nv032177rm(MODULE_LOG_TAG, 0x1124_0000, 0, 0);
                 hal.trace_nv031507rm();
-                return Err(NvStatus(st338));
+                return Ok(NvStatus(st338));
             }
         }
 
@@ -1448,7 +1510,7 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
     if st_clr != NV_OK {
         hal.log_nv032177rm(MODULE_LOG_TAG, 0x112a_1000, st_clr as u64, 0);
         hal.trace_nv031509rm(st_clr);
-        return Err(NvStatus(st_clr));
+        return Ok(NvStatus(st_clr));
     }
 
     if slot.flag_ec8 != 0 && bus.flag_8d7 == 0 {
@@ -1456,11 +1518,7 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
     }
 
     if flags & 1 == 0 {
-        return if saved_status == NV_OK {
-            Ok(())
-        } else {
-            Err(NvStatus(saved_status))
-        };
+        return Ok(NvStatus(saved_status));
     }
 
     // flags & 1: flush WC, mode from `_nv029564rm`, slot 0x410, then GPU loop.
@@ -1521,11 +1579,7 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
     }
     hal.nv023631rm(dev, loop_flag, 1, 0, LABEL_UPDATE);
 
-    if saved_status == NV_OK {
-        Ok(())
-    } else {
-        Err(NvStatus(saved_status))
-    }
+    Ok(NvStatus(saved_status))
 }
 
 fn bar1_rollback_d21a0<H: BusApertureRmHal>(
@@ -1535,8 +1589,10 @@ fn bar1_rollback_d21a0<H: BusApertureRmHal>(
     dev: ObjHandle,
     bar_idx: u32,
     err: u32,
-) -> Result<(), NvStatus> {
-    hal.bar1_slot_2c0(dev, bus.hal_table_170, bar_idx);
+    entry: &mut KeplerBar1Slot,
+) -> Result<NvStatus, NvStatus> {
+    // Slot 0x2c0 (`_nv013800rm` at `0xd29c7`) stores 0 to `[entry+0x18]` on teardown.
+    hal.bar1_slot_2c0(dev, bus.hal_table_170, bar_idx, &mut entry.field_18);
     let class_idx = dev_state.class_index_d04;
     let mut cursor = 0u32;
     let mask: u32;
@@ -1576,7 +1632,7 @@ fn bar1_rollback_d21a0<H: BusApertureRmHal>(
     }
     hal.nv023631rm(dev, 1, 1, 0, LABEL_BAR1);
     dev_state.bar1_state_e70 = 0;
-    Err(NvStatus(err))
+    Ok(NvStatus(err))
 }
 
 fn bar1_finalize_d1f00<H: BusApertureRmHal>(
@@ -1585,13 +1641,13 @@ fn bar1_finalize_d1f00<H: BusApertureRmHal>(
     bus: &KeplerBusState,
     info: &KeplerBusInfo,
     dev: ObjHandle,
-) -> Result<(), NvStatus> {
+) -> Result<NvStatus, NvStatus> {
     let bar1_base = info.field_45b0;
     let bar1_45b8 = info.field_45b8;
     let rep = hal.nv023587rm(dev);
     if dev != rep || bus.flag_8c9 != 0 {
         dev_state.bar1_state_e70 = 0;
-        return Ok(());
+        return Ok(NvStatus(NV_OK));
     }
 
     let class_idx = dev_state.class_index_d04;
@@ -1631,7 +1687,7 @@ fn bar1_finalize_d1f00<H: BusApertureRmHal>(
     }
     hal.nv023631rm(dev, 1, 1, 0, LABEL_BAR1);
     dev_state.bar1_state_e70 = 0;
-    Ok(())
+    Ok(NvStatus(NV_OK))
 }
 
 fn bar1_slot2c8_and_finalize<H: BusApertureRmHal>(
@@ -1641,11 +1697,12 @@ fn bar1_slot2c8_and_finalize<H: BusApertureRmHal>(
     info: &KeplerBusInfo,
     dev: ObjHandle,
     bar_idx: u32,
-) -> Result<(), NvStatus> {
+    entry: &mut KeplerBar1Slot,
+) -> Result<NvStatus, NvStatus> {
     // slot 0x2c8: rdi=bus_hal, rsi=dev (reversed argument order vs slot 0x2c0).
     let st = hal.bar1_slot_2c8(bus.hal_table_170, dev);
     if st != NV_OK {
-        return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st);
+        return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st, entry);
     }
     if dev_state.flag_e3a != 0 {
         hal.nv013969rm(dev, bus.self_token);
@@ -1696,7 +1753,8 @@ fn bar1_slot88_prep<H: BusApertureRmHal>(
 /// corresponds to `bar1_info + 56*i`, so `slots[0].field_18` is `[bar1_info+0x18]`).
 /// `dvsr_offline_budget` bounds the offline `'dvsr'` loop for host safety; 470's
 /// own cursor advances by 4 GiB per iteration toward `entry.field_30`. Exhausting
-/// this host-only budget returns `NV_ERR_TIMEOUT` (`0x65`) without 470 rollback.
+/// this host-only budget runs the `d21a0` rollback (slot `0x2c0` teardown clears
+/// `field_18` so retry re-initializes) and returns inner `NV_ERR_TIMEOUT` (`0x65`).
 #[allow(clippy::too_many_arguments)]
 pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
     _io: &mut B,
@@ -1708,7 +1766,7 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
     bar1_alloc_obj: ObjHandle,
     args: &InitBar1Args,
     dvsr_offline_budget: u32,
-) -> Result<(), NvStatus> {
+) -> Result<NvStatus, NvStatus> {
     let dev = args.dev;
     let bar_idx = args.bar_idx;
     let bi = bar_idx as usize;
@@ -1716,9 +1774,15 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
     if dev_state.bar1_kind_28d0 == 4 {
         return bar1_finalize_d1f00(hal, dev_state, bus, info, dev);
     }
-    if slots.get(bi).map(|s| s.field_18).unwrap_or(0) != 0 {
-        // Already initialized: returns 0 immediately with no field writes/calls.
-        return Ok(());
+    // Offline slice bound guard (after the `0x28d0 == 4` path that never touches slots):
+    // prevents OOB indices from allocating handles that cannot be stored/released.
+    if bi >= slots.len() {
+        return Ok(NvStatus(NV_ERR_INVALID_ARGUMENT));
+    }
+    if slots[bi].field_18 != 0 {
+        // Genuinely initialized slot: returns 0 with no field writes/calls. All
+        // failure/timeout rollback paths below clear `field_18` via slot 0x2c0.
+        return Ok(NvStatus(NV_OK));
     }
 
     // d1f38 main allocation path.
@@ -1744,7 +1808,7 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
         if let Some(s) = slots.get_mut(bi) {
             s.field_18 = 0;
         }
-        return Err(NvStatus(st70));
+        return Ok(NvStatus(st70));
     }
     if let Some(s) = slots.get_mut(bi) {
         s.field_18 = entry_18;
@@ -1755,7 +1819,7 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
     let st48 = hal.bar1_alloc2_slot_48(alloc2, lim_minus);
     if st48 != NV_OK {
         hal.log_nv032177rm(MODULE_LOG_TAG, 0x04fb_0000, 0, 0);
-        return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st48);
+        return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st48, &mut slots[bi]);
     }
 
     let max_lim = hal.bar1_slot_180(dev, bus.hal_table_170, 1);
@@ -1775,7 +1839,15 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
             loop {
                 if used >= dvsr_offline_budget {
                     // Offline host budget guard (not a 470 status branch).
-                    return Err(NvStatus(NV_ERR_TIMEOUT));
+                    return bar1_rollback_d21a0(
+                        hal,
+                        dev_state,
+                        bus,
+                        dev,
+                        bar_idx,
+                        NV_ERR_TIMEOUT,
+                        &mut slots[bi],
+                    );
                 }
                 used = used.wrapping_add(1);
                 let st_d = hal.bar1_dvsr(alloc2, &mut s34, &mut s40, &mut s38, &mut out);
@@ -1783,7 +1855,15 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
                     hal.log_nv032177rm(MODULE_LOG_TAG, 0x0547_2200, s40, s38);
                     hal.log_nv032177rm(MODULE_LOG_TAG, 0x0556_0000, 0, 0);
                     hal.trace_nv031507rm();
-                    return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st_d);
+                    return bar1_rollback_d21a0(
+                        hal,
+                        dev_state,
+                        bus,
+                        dev,
+                        bar_idx,
+                        st_d,
+                        &mut slots[bi],
+                    );
                 }
                 let expected_end = s40.wrapping_add(s38).wrapping_sub(1);
                 if out.f0 != s40 || out.f8 != expected_end {
@@ -1791,7 +1871,15 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
                     hal.log_nv032177rm(MODULE_LOG_TAG, 0x054f_2222, 0, expected_end);
                     hal.log_nv032177rm(MODULE_LOG_TAG, 0x0556_0000, 0, 0);
                     hal.trace_nv031507rm();
-                    return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, NV_ERR_GENERIC);
+                    return bar1_rollback_d21a0(
+                        hal,
+                        dev_state,
+                        bus,
+                        dev,
+                        bar_idx,
+                        NV_ERR_GENERIC,
+                        &mut slots[bi],
+                    );
                 }
                 s40 = out.f0.wrapping_add(0x1_0000_0000);
                 if s40 >= lim30 {
@@ -1800,7 +1888,7 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
             }
         }
         // All bar_idx != 0 exits from d2685/d23a2/d2693 reach slot 0x2c8 directly.
-        return bar1_slot2c8_and_finalize(hal, dev_state, bus, info, dev, bar_idx);
+        return bar1_slot2c8_and_finalize(hal, dev_state, bus, info, dev, bar_idx, &mut slots[bi]);
     }
 
     // bar_idx == 0 paths.
@@ -1811,20 +1899,20 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
         if handle == 0 {
             hal.log_nv032177rm(MODULE_LOG_TAG, 0x05a5_0000, 0, 0);
             dev_state.bar1_state_e70 = 0;
-            return Ok(());
+            return Ok(NvStatus(NV_OK));
         }
         let mut out0 = 0u64;
         let mut out1 = hal.bar1_handle_field_28(handle);
         let st_a0 = hal.bar1_slot_2a0_map(dev, bus.hal_table_170, handle, &mut out0, &mut out1);
         if st_a0 != NV_OK {
             hal.log_nv032177rm(MODULE_LOG_TAG, 0x0589_2100, out1, st_a0 as u64);
-            return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st_a0);
+            return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st_a0, &mut slots[bi]);
         }
         if out0 != 0 {
             hal.log_nv032177rm(MODULE_LOG_TAG, 0x0597_2100, out0, 0);
             hal.bar1_slot_2a8_second(dev, bus.hal_table_170, handle, out0, out1, 0xa0);
             dev_state.bar1_state_e70 = 0;
-            return Ok(());
+            return Ok(NvStatus(NV_OK));
         }
         bus.flag_8d5 = 1;
     }
@@ -1832,10 +1920,10 @@ pub fn bus_init_bar1_gk104<B: RegisterIo, H: BusApertureRmHal>(
     // Shared bar_idx==0 fallthrough (d1d9e/d23a2 with bar_idx==0).
     if !(dev_state.rc_byte_a56 != 0 && dev_state.rc_byte_a55 != 0) {
         if let Err(st88) = bar1_slot88_prep(hal, bus, info, slots, dev, lim_minus) {
-            return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st88);
+            return bar1_rollback_d21a0(hal, dev_state, bus, dev, bar_idx, st88, &mut slots[bi]);
         }
     }
-    bar1_slot2c8_and_finalize(hal, dev_state, bus, info, dev, bar_idx)
+    bar1_slot2c8_and_finalize(hal, dev_state, bus, info, dev, bar_idx, &mut slots[bi])
 }
 
 #[cfg(test)]
@@ -2550,8 +2638,16 @@ mod tests {
                 0
             }
         }
-        fn bar1_slot_2c0(&mut self, dev: ObjHandle, bus_hal: ObjHandle, bar_idx: u32) {
+        fn bar1_slot_2c0(
+            &mut self,
+            dev: ObjHandle,
+            bus_hal: ObjHandle,
+            bar_idx: u32,
+            slot_18: &mut ObjHandle,
+        ) {
             self.push(Op::BSlot2c0, &[dev, bus_hal, bar_idx as u64]);
+            // Models _nv013800rm (`0xd29c7` mov qword [entry+0x18], 0).
+            *slot_18 = 0;
         }
         fn bar1_slot_518(&mut self, cur: ObjHandle, table: ObjHandle) {
             self.push(Op::BSlot518, &[cur, table]);
@@ -2689,7 +2785,7 @@ mod tests {
             &mem,
             &args,
         );
-        assert_eq!(r, Ok(()));
+        assert_eq!(r, Ok(NvStatus(NV_OK)));
         assert_eq!(
             io.log,
             vec![
@@ -2753,7 +2849,7 @@ mod tests {
                 &mem,
                 &args
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(io.writes()[3], (0x23b51311, 0x12345000));
 
@@ -2778,7 +2874,7 @@ mod tests {
                 &mem2,
                 &args
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(io.writes()[3], (0x23b51311, 0x12345002));
         let logs: Vec<u64> = hal
@@ -2804,7 +2900,7 @@ mod tests {
                 &mem,
                 &args
             ),
-            Err(NvStatus(0x40))
+            Ok(NvStatus(0x40))
         );
         assert!(io.log.is_empty());
         assert_eq!(hal.calls.last(), Some(&ev(Op::Tr509, &[0x40])));
@@ -2825,7 +2921,7 @@ mod tests {
                 &mem,
                 &args
             ),
-            Err(NvStatus(0x53))
+            Ok(NvStatus(0x53))
         );
         assert_eq!(io.writes().len(), 4);
         assert_eq!(hal.calls.last(), Some(&ev(Op::Tr509, &[0x53])));
@@ -2850,7 +2946,7 @@ mod tests {
         );
         assert_eq!(io.writes(), vec![(0x23b51319, 0x1fff), (0x23b5131d, 0)]);
         assert_eq!(hal.calls.iter().filter(|c| c.op == Op::I9580).count(), 1);
-        assert!(!hal.calls.iter().any(|c| c.op == Op::I478 && c.args[2] == 9));
+        assert_eq!(hal.calls.last(), Some(&ev(Op::I478, &[100, 0x170, 9])));
 
         // flag_8d7 != 0 branch -> slot 0x690 direct return.
         let bus2 = KeplerBusState {
@@ -2871,7 +2967,7 @@ mod tests {
                 &mem,
                 &args
             ),
-            Err(NvStatus(0x56))
+            Ok(NvStatus(0x56))
         );
         assert_eq!(
             hal.calls,
@@ -2910,7 +3006,7 @@ mod tests {
                 &mem,
                 &args
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(
             hal.calls,
@@ -2937,7 +3033,7 @@ mod tests {
         hal.q551.push_back(false);
         assert_eq!(
             bus_init_instblk_gk104(&mut io, &mut hal, &ds, &bus, &info, &mem, &args),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(!hal.calls.iter().any(|c| c.op == Op::I9593));
         assert_eq!(
@@ -2975,7 +3071,7 @@ mod tests {
         };
         assert_eq!(
             bus_init_instblk_gk104(&mut io, &mut hal, &ds, &bus, &info, &mem, &args),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         let cursors: Vec<(u64, u64)> = hal
             .calls
@@ -3008,7 +3104,7 @@ mod tests {
         let mut io2 = MockIo::new();
         assert_eq!(
             bus_init_instblk_gk104(&mut io2, &mut hal2, &ds, &bus, &info2, &mem, &args),
-            Err(NvStatus(NV_ERR_INSUFFICIENT_RESOURCES))
+            Ok(NvStatus(NV_ERR_INSUFFICIENT_RESOURCES))
         );
         assert_eq!(
             hal2.calls[hal2.calls.len() - 2..],
@@ -3046,7 +3142,7 @@ mod tests {
                 &map_args(),
                 &mut a5
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(a5, 0xdead_beef_0000_1000);
         assert!(io.log.is_empty());
@@ -3177,7 +3273,7 @@ mod tests {
         };
         let mut a5 = 0u64;
         let r = bus_map_fb_aperture_gk104(&mut io, &mut hal, &ds, &bus, &map_args(), &mut a5);
-        assert_eq!(r, Err(NvStatus(0x1f)));
+        assert_eq!(r, Ok(NvStatus(0x1f)));
         assert!(io.log.is_empty());
 
         // Slot 0x2a8 rollback unmap must be called ONLY on cur2=200 (cf4=2 bit set in ebx_acc=4),
@@ -3232,7 +3328,7 @@ mod tests {
         let mut a5 = 0u64;
         assert_eq!(
             bus_map_fb_aperture_gk104(&mut io, &mut hal, &ds, &bus, &map_args(), &mut a5),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal
             .calls
@@ -3263,7 +3359,7 @@ mod tests {
         let mut a5 = 0u64;
         assert_eq!(
             bus_map_fb_aperture_gk104(&mut io, &mut hal, &inst_dev_state(), &bus, &args, &mut a5),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal
             .calls
@@ -3289,7 +3385,7 @@ mod tests {
         };
         assert_eq!(
             bus_unmap_fb_aperture_gk104(&mut io, &mut hal, &inst_dev_state(), &args),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal
             .calls
@@ -3330,7 +3426,7 @@ mod tests {
         };
         assert_eq!(
             bus_unmap_fb_aperture_gk104(&mut io, &mut hal, &inst_dev_state(), &args),
-            Err(NvStatus(0xffff))
+            Ok(NvStatus(0xffff))
         );
         assert!(hal.calls.iter().any(|c| c.op == Op::Log
             && c.args[1] == 0x1213_1200
@@ -3364,7 +3460,7 @@ mod tests {
         };
         assert_eq!(
             bus_unmap_fb_aperture_gk104(&mut io, &mut hal2, &ds, &args2),
-            Err(NvStatus(0x53))
+            Ok(NvStatus(0x53))
         );
         let unmaps: Vec<u64> = hal2
             .calls
@@ -3484,7 +3580,7 @@ mod tests {
                 &[],
                 &a
             ),
-            Err(NvStatus(0x1f))
+            Ok(NvStatus(0x1f))
         );
         assert!(hal
             .calls
@@ -3510,7 +3606,7 @@ mod tests {
                 &[],
                 &a2
             ),
-            Err(NvStatus(0x1f))
+            Ok(NvStatus(0x1f))
         );
         assert!(hal
             .calls
@@ -3534,7 +3630,7 @@ mod tests {
                 &[],
                 &upd_args(2)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(!hal
             .calls
@@ -3559,7 +3655,7 @@ mod tests {
                 &[],
                 &a3
             ),
-            Err(NvStatus(0x1f))
+            Ok(NvStatus(0x1f))
         );
     }
 
@@ -3606,7 +3702,7 @@ mod tests {
             &[],
             &upd_args(1),
         );
-        assert_eq!(r, Ok(()));
+        assert_eq!(r, Ok(NvStatus(NV_OK)));
         assert_eq!(hal.vmm_ctxs.len(), 1);
         let ctx = hal.vmm_ctxs[0];
         assert_eq!(ctx.tpl, [0x8, 0x300, 0x2a0, 0x660]);
@@ -3700,7 +3796,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         // field_val = (w1 & 0xffffffff) >> 2 = 0x44 >> 2 = 0x11 = 17. Make table entry i=1 val=0x11 (indices 2,3):
         let ctx = hal.vmm_ctxs[0];
@@ -3745,7 +3841,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(hal2.vmm_ctxs[0].sel_token, 0x2000 + 0x70);
         assert!(!hal2
@@ -3774,7 +3870,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(hal3.vmm_ctxs[0].sel_token, 0);
         assert!(!hal3
@@ -3839,7 +3935,7 @@ mod tests {
                 &[],
                 &upd_args(8)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal
             .calls
@@ -3869,7 +3965,7 @@ mod tests {
                 &[],
                 &upd_args(8)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal0
             .calls
@@ -3900,7 +3996,7 @@ mod tests {
                 &[],
                 &upd_args(5)
             ),
-            Err(NvStatus(0x65))
+            Ok(NvStatus(0x65))
         );
         assert!(hal4
             .calls
@@ -3929,7 +4025,7 @@ mod tests {
                 &[],
                 &upd_args(5)
             ),
-            Err(NvStatus(0x40))
+            Ok(NvStatus(0x40))
         );
         assert!(hal5
             .calls
@@ -3985,7 +4081,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal
             .calls
@@ -4010,7 +4106,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Err(NvStatus(0x56))
+            Ok(NvStatus(0x56))
         );
         assert_eq!(hal2.tree_attached.get(&0x777), Some(&true));
         assert!(!hal2
@@ -4039,7 +4135,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(!hal3.calls.iter().any(|c| c.op == Op::Up338));
 
@@ -4070,7 +4166,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Err(NvStatus(0x1f))
+            Ok(NvStatus(0x1f))
         );
         assert_eq!(hal4.tree_attached.get(&0x777), Some(&true));
         assert!(hal4
@@ -4096,7 +4192,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Err(NvStatus(0x40))
+            Ok(NvStatus(0x40))
         );
         assert_eq!(hal5.tree_attached.get(&0x777), None);
         assert!(hal5
@@ -4122,7 +4218,7 @@ mod tests {
                 &[],
                 &upd_args(0)
             ),
-            Err(NvStatus(0x51))
+            Ok(NvStatus(0x51))
         );
         assert_eq!(hal6.tree_attached.get(&0x777), Some(&false));
         assert!(hal6
@@ -4177,7 +4273,7 @@ mod tests {
                 &[0x900],
                 &upd_args(1)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal
             .calls
@@ -4219,7 +4315,7 @@ mod tests {
                 &[],
                 &upd_args(1)
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         let tlbs2: Vec<u64> = hal2
             .calls
@@ -4280,7 +4376,7 @@ mod tests {
         slots: &mut [KeplerBar1Slot],
         bar_idx: u32,
         budget: u32,
-    ) -> Result<(), NvStatus> {
+    ) -> Result<NvStatus, NvStatus> {
         let mut io = MockIo::new();
         let args = InitBar1Args { dev: 100, bar_idx };
         let r = bus_init_bar1_gk104(&mut io, hal, ds, bus, info, slots, 0xa11000, &args, budget);
@@ -4307,7 +4403,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(!hal
             .calls
@@ -4330,7 +4426,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal2.calls.is_empty());
         assert_eq!(ds2.bar1_state_e70, 0x77);
@@ -4355,7 +4451,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Err(NvStatus(0x51))
+            Ok(NvStatus(0x51))
         );
         assert_eq!(slots[0].field_18, 0);
         assert_eq!(ds.bar1_state_e70, 0x99); // untouched on slot 0x70 failure (bus.flag_8c9==1 skipped d22d8 clear)
@@ -4386,7 +4482,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(ds2.bar1_state_e70, 0);
         assert_eq!(slots2[0].field_18, 0x7001);
@@ -4418,7 +4514,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Err(NvStatus(0x44))
+            Ok(NvStatus(0x44))
         );
         assert_eq!(hal3.calls[4], ev(Op::BSlot2c8, &[0x170, 100]));
         assert_eq!(hal3.calls[5], ev(Op::BSlot2c0, &[100, 0x170, 0]));
@@ -4453,7 +4549,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal
             .calls
@@ -4484,7 +4580,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Err(NvStatus(0x45))
+            Ok(NvStatus(0x45))
         );
         assert!(hal2.calls.iter().any(|c| c.op == Op::Log
             && c.args[1] == 0x0589_2100
@@ -4509,7 +4605,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal3
             .calls
@@ -4535,7 +4631,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(bus4.flag_8d5, 1);
         assert!(hal4.calls.iter().any(|c| c.op == Op::BSlot2c8));
@@ -4563,7 +4659,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         let s88 = hal.calls.iter().find(|c| c.op == Op::BSlot88).unwrap();
         assert_eq!(s88.args[0], slots[0].field_18); // p1 = [bar1_info + 0x18] = entry_18 from alloc (0x7001)
@@ -4592,7 +4688,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal2
             .calls
@@ -4613,7 +4709,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert_eq!(
             hal3.calls
@@ -4638,7 +4734,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Err(NvStatus(0x57))
+            Ok(NvStatus(0x57))
         );
         assert!(hal4
             .calls
@@ -4677,7 +4773,7 @@ mod tests {
                 1,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         let dvsr_calls: Vec<&Call> = hal.calls.iter().filter(|c| c.op == Op::BDvsr).collect();
         assert_eq!(dvsr_calls.len(), 2);
@@ -4701,7 +4797,7 @@ mod tests {
                 1,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Err(NvStatus(0xffff))
+            Ok(NvStatus(0xffff))
         );
         assert!(hal2.calls.iter().any(|c| c.op == Op::Log
             && c.args[1] == 0x054f_2222
@@ -4724,7 +4820,7 @@ mod tests {
                 1,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Err(NvStatus(0x3b))
+            Ok(NvStatus(0x3b))
         );
         assert!(hal3
             .calls
@@ -4733,14 +4829,29 @@ mod tests {
         assert!(hal3.calls.iter().any(|c| c.op == Op::BSlot2c0));
 
         slots[1].field_18 = 0;
-        // Offline budget = 1 -> second iteration blocked with NV_ERR_TIMEOUT (0x65), no 470 rollback.
+        // Offline budget = 1 -> host timeout runs rollback (slot 0x2c0 clears field_18),
+        // returns inner 0x65, and a retry with sufficient budget re-initializes.
         let mut hal4 = MockHal::new();
         assert_eq!(
             run_bar1(&mut hal4, &mut ds, &mut bus, &mut info, &mut slots, 1, 1),
-            Err(NvStatus(0x65))
+            Ok(NvStatus(0x65))
         );
         assert_eq!(hal4.calls.iter().filter(|c| c.op == Op::BDvsr).count(), 1);
-        assert!(!hal4.calls.iter().any(|c| c.op == Op::BSlot2c0));
+        assert!(hal4.calls.iter().any(|c| c.op == Op::BSlot2c0));
+        assert_eq!(slots[1].field_18, 0);
+        assert_eq!(
+            run_bar1(
+                &mut hal4,
+                &mut ds,
+                &mut bus,
+                &mut info,
+                &mut slots,
+                1,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(NV_OK))
+        );
+        assert_eq!(hal4.calls.iter().filter(|c| c.op == Op::BDvsr).count(), 3);
 
         slots[1].field_18 = 0;
         // flag_48/70 error: bar_idx != 0 but flag_2d90 == 0 -> skips dvsr entirely and calls slot 2c8.
@@ -4756,7 +4867,7 @@ mod tests {
                 1,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(!hal5.calls.iter().any(|c| c.op == Op::BDvsr));
         assert!(hal5.calls.iter().any(|c| c.op == Op::BSlot2c8));
@@ -4780,7 +4891,7 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(
             hal.calls
@@ -4815,12 +4926,364 @@ mod tests {
                 0,
                 DEFAULT_DVSR_ITER_BUDGET
             ),
-            Ok(())
+            Ok(NvStatus(NV_OK))
         );
         assert!(hal2
             .calls
             .iter()
             .any(|c| c.op == Op::S635 && c.args == [100, 1, 0, 0, 0, 0, 0, 0]));
         assert!(hal2.calls.iter().any(|c| c.op == Op::BWriteSib));
+    }
+
+    #[test]
+    fn instblk_provider_err_vs_executed_status_and_window_restore() {
+        let info = KeplerBusInfo {
+            field_e38: 0x123456789,
+            ..Default::default()
+        };
+        let mem = KeplerMemDesc {
+            kind_68: 1,
+            field_6c: 1,
+            field_74: 1,
+            field_80: 0,
+        };
+        let args = InitInstBlkArgs {
+            dev: 100,
+            arg3: 0,
+            arg4: 0xdead,
+            arg5: 0x1000,
+            arg6: 0,
+        };
+
+        let bus690 = KeplerBusState {
+            hal_table_170: 0x170,
+            flag_8d7: 1,
+            ..Default::default()
+        };
+        let mut hal = MockHal::new();
+        hal.q_690_st.push_back(0xffff);
+        let mut io = MockIo::new();
+        assert_eq!(
+            bus_init_instblk_gk104(
+                &mut io,
+                &mut hal,
+                &inst_dev_state(),
+                &bus690,
+                &info,
+                &mem,
+                &args
+            ),
+            Ok(NvStatus(0xffff))
+        );
+        assert!(io.log.is_empty());
+
+        let bus0 = KeplerBusState {
+            hal_table_170: 0x170,
+            flag_8d7: 0,
+            ..Default::default()
+        };
+        let mut io2 = MockIo::new();
+        io2.fail_write_at = Some((0, NvStatus(0xffff)));
+        let mut hal2 = MockHal::new();
+        hal2.q_480.extend([0x1111, 0x5678]);
+        hal2.q_478_st.extend([0, 0x99]);
+        assert_eq!(
+            bus_init_instblk_gk104(
+                &mut io2,
+                &mut hal2,
+                &inst_dev_state(),
+                &bus0,
+                &info,
+                &mem,
+                &args
+            ),
+            Err(NvStatus(0xffff))
+        );
+        assert!(io2.log.is_empty());
+        assert_eq!(
+            hal2.calls.last(),
+            Some(&ev(Op::I478, &[100, 0x170, 0x1111]))
+        );
+
+        let mut io3 = MockIo::new();
+        io3.fail_write_at = Some((3, NvStatus(0x777)));
+        let mut hal3 = MockHal::new();
+        hal3.q_480.extend([0x1111, 0x5678]);
+        hal3.q_478_st.extend([0, 0]);
+        assert_eq!(
+            bus_init_instblk_gk104(
+                &mut io3,
+                &mut hal3,
+                &inst_dev_state(),
+                &bus0,
+                &info,
+                &mem,
+                &args
+            ),
+            Err(NvStatus(0x777))
+        );
+        assert_eq!(io3.writes().len(), 3);
+        assert_eq!(
+            hal3.calls.last(),
+            Some(&ev(Op::I478, &[100, 0x170, 0x1111]))
+        );
+    }
+
+    #[test]
+    fn map_stock_raw_or_cf4_zero_parity() {
+        // Pins 470 `0xd6003` raw `or ebx, [r13+0xcf4]` behavior for a GPU with cf4=0:
+        // ORing position 0 leaves ebx_acc unchanged (0), so pass-2 `bt` finds no bits set.
+        let ds = KeplerDeviceState {
+            class_index_d04: 4,
+            ..Default::default()
+        };
+        let mut hal = MockHal::new();
+        hal.primary_handle = 100;
+        hal.class_mask = 0x03;
+        hal.q551.extend([false, true, false]);
+        hal.q_arg5_write.extend([0xaaaa000, 0xaaaa000]);
+        hal.q_18999_st.extend([0, 0x1f]);
+
+        let mut io = MockIo::new();
+        let bus = KeplerBusState {
+            hal_table_170: 0x7770,
+            ..Default::default()
+        };
+        let mut a5 = 0u64;
+        assert_eq!(
+            bus_map_fb_aperture_gk104(&mut io, &mut hal, &ds, &bus, &map_args(), &mut a5),
+            Ok(NvStatus(0x1f))
+        );
+        assert!(!hal.calls.iter().any(|c| c.op == Op::Slot2a8));
+        assert_eq!(a5, 0xaaaa000);
+    }
+
+    #[test]
+    fn bar1_rollback_all_causes_retry_reinitializes() {
+        let (mut ds, mut bus, mut info, mut slots) = bar1_harness();
+        bus.flag_8c9 = 1;
+        let mut hal = MockHal::new();
+        hal.q_bar48.push_back(0x33);
+        assert_eq!(
+            run_bar1(
+                &mut hal,
+                &mut ds,
+                &mut bus,
+                &mut info,
+                &mut slots,
+                0,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(0x33))
+        );
+        assert_eq!(slots[0].field_18, 0);
+        assert_eq!(hal.calls.iter().filter(|c| c.op == Op::BSlot70).count(), 1);
+        assert_eq!(
+            run_bar1(
+                &mut hal,
+                &mut ds,
+                &mut bus,
+                &mut info,
+                &mut slots,
+                0,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(NV_OK))
+        );
+        assert_eq!(hal.calls.iter().filter(|c| c.op == Op::BSlot70).count(), 2);
+
+        let (mut ds2, mut bus2, mut info2, mut slots2) = bar1_harness();
+        bus2.flag_8d4 = 1;
+        bus2.flag_8c9 = 1;
+        let mut hal2 = MockHal::new();
+        hal2.q_bar_2a0.push_back((0x45, 0, 0x1234));
+        assert_eq!(
+            run_bar1(
+                &mut hal2,
+                &mut ds2,
+                &mut bus2,
+                &mut info2,
+                &mut slots2,
+                0,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(0x45))
+        );
+        assert_eq!(slots2[0].field_18, 0);
+        assert_eq!(
+            run_bar1(
+                &mut hal2,
+                &mut ds2,
+                &mut bus2,
+                &mut info2,
+                &mut slots2,
+                0,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(NV_OK))
+        );
+        assert_eq!(hal2.calls.iter().filter(|c| c.op == Op::BSlot70).count(), 2);
+
+        let (mut ds3, mut bus3, mut info3, mut slots3) = bar1_harness();
+        let mut hal3 = MockHal::new();
+        hal3.q_bar_88.push_back((0x57, 0));
+        assert_eq!(
+            run_bar1(
+                &mut hal3,
+                &mut ds3,
+                &mut bus3,
+                &mut info3,
+                &mut slots3,
+                0,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(0x57))
+        );
+        assert_eq!(slots3[0].field_18, 0);
+        bus3.flag_8c9 = 1;
+        assert_eq!(
+            run_bar1(
+                &mut hal3,
+                &mut ds3,
+                &mut bus3,
+                &mut info3,
+                &mut slots3,
+                0,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(NV_OK))
+        );
+        assert_eq!(hal3.calls.iter().filter(|c| c.op == Op::BSlot70).count(), 2);
+
+        let (mut ds4, mut bus4, mut info4, mut slots4) = bar1_harness();
+        bus4.flag_8c9 = 1;
+        let mut hal4 = MockHal::new();
+        hal4.q_bar_2c8.push_back(0x44);
+        assert_eq!(
+            run_bar1(
+                &mut hal4,
+                &mut ds4,
+                &mut bus4,
+                &mut info4,
+                &mut slots4,
+                0,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(0x44))
+        );
+        assert_eq!(slots4[0].field_18, 0);
+        assert_eq!(
+            run_bar1(
+                &mut hal4,
+                &mut ds4,
+                &mut bus4,
+                &mut info4,
+                &mut slots4,
+                0,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(NV_OK))
+        );
+        assert_eq!(hal4.calls.iter().filter(|c| c.op == Op::BSlot70).count(), 2);
+
+        let (mut ds5, mut bus5, mut info5, _s5) = bar1_harness();
+        ds5.flag_2d90 = 1;
+        bus5.flag_8c9 = 1;
+        let mut slots5 = vec![
+            KeplerBar1Slot {
+                field_18: 0,
+                field_20: 0,
+                field_30: 0,
+            },
+            KeplerBar1Slot {
+                field_18: 0,
+                field_20: 0,
+                field_30: 0x1_0000_0001,
+            },
+        ];
+        let mut hal5 = MockHal::new();
+        hal5.q_dvsr.push_back((0x3b, 0x10000, 0, 0));
+        assert_eq!(
+            run_bar1(
+                &mut hal5,
+                &mut ds5,
+                &mut bus5,
+                &mut info5,
+                &mut slots5,
+                1,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(0x3b))
+        );
+        assert_eq!(slots5[1].field_18, 0);
+        assert_eq!(
+            run_bar1(
+                &mut hal5,
+                &mut ds5,
+                &mut bus5,
+                &mut info5,
+                &mut slots5,
+                1,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(NV_OK))
+        );
+        assert_eq!(hal5.calls.iter().filter(|c| c.op == Op::BSlot70).count(), 2);
+    }
+
+    #[test]
+    fn bar1_bar_idx_oob_guard_and_kind4_fastpath() {
+        let (mut ds, mut bus, mut info, mut slots) = bar1_harness();
+        for f2d90 in [0u8, 1u8] {
+            ds.flag_2d90 = f2d90;
+            let mut hal = MockHal::new();
+            assert_eq!(
+                run_bar1(
+                    &mut hal,
+                    &mut ds,
+                    &mut bus,
+                    &mut info,
+                    &mut slots,
+                    5,
+                    DEFAULT_DVSR_ITER_BUDGET
+                ),
+                Ok(NvStatus(NV_ERR_INVALID_ARGUMENT))
+            );
+            assert!(!hal.calls.iter().any(|c| c.op == Op::BSlot70));
+        }
+        let mut hal_b = MockHal::new();
+        assert_eq!(
+            run_bar1(
+                &mut hal_b,
+                &mut ds,
+                &mut bus,
+                &mut info,
+                &mut slots,
+                2,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(NV_ERR_INVALID_ARGUMENT))
+        );
+        assert!(!hal_b.calls.iter().any(|c| c.op == Op::BSlot70));
+
+        ds.bar1_kind_28d0 = 4;
+        bus.flag_8c9 = 1;
+        let mut hal4 = MockHal::new();
+        assert_eq!(
+            run_bar1(
+                &mut hal4,
+                &mut ds,
+                &mut bus,
+                &mut info,
+                &mut slots,
+                99,
+                DEFAULT_DVSR_ITER_BUDGET
+            ),
+            Ok(NvStatus(NV_OK))
+        );
+        assert!(!hal4
+            .calls
+            .iter()
+            .any(|c| c.op == Op::BSlot70 || c.op == Op::BSlot2c8));
     }
 }
