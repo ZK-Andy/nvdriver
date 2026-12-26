@@ -3758,7 +3758,8 @@ mod tests {
         let (s_lo, e_lo, w_lo) = run_with_flags(0x0200_0000);
         let (s_hi, e_hi, w_hi) = run_with_flags(0x8200_0000);
         assert_eq!((s_lo, s_hi), (0x40_0000, 0x40_0000));
-        assert!(e_lo > s_lo && e_hi == e_lo);
+        // 0x4000-byte memdesc at VA 0x40_0000 with 4K pages ends at 0x40_3fff.
+        assert_eq!((e_lo, e_hi), (0x40_3fff, 0x40_3fff));
         // Bit 31 toggle reaches `f_136` in the prepared template passed to the callback.
         assert_eq!(w_hi.wrapping_sub(w_lo), 0x8);
     }
@@ -3773,9 +3774,9 @@ mod tests {
                 ..m.md_def
             },
         );
-        // Six-address pattern [0, 0x1000, 0x2000, 0x3000, 0x4000, 0x6000]
-        // expressed as an index-dependent lookup table via arr_step per pair:
-        // set step 0x1000 (pairs 0,1 and 2,3 pass, pair at 4 would fail if reached).
+        // Constant arr_step 0x1000 makes every adjacent pair contiguous in this
+        // mock; this test only pins the stock `r15 += r14` accumulation's read
+        // sequence (indices [0,1,2,3] and never pair (4,5)), not a failure path.
         let arr = NvArrayView::init(0x555, 6);
         let w = WorkerArgs {
             gpu: 1,
