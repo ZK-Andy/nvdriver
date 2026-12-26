@@ -1184,14 +1184,14 @@ def main(argv: list[str] | None = None) -> int:
         if not OUTPUT_PATH.exists():
             print(f"MISMATCH: {OUTPUT_PATH} missing", file=sys.stderr)
             return 1
-        committed = OUTPUT_PATH.read_text(encoding="utf-8")
-        if committed != text:
+        committed = OUTPUT_PATH.read_bytes()
+        if committed != text.encode("utf-8"):
             print(f"MISMATCH: {OUTPUT_PATH} differs from regenerated oracle output", file=sys.stderr)
             return 1
         print(f"OK: {OUTPUT_PATH.relative_to(REPO_ROOT)} matches gcc C oracle")
         return 0
 
-    OUTPUT_PATH.write_text(text, encoding="utf-8")
+    OUTPUT_PATH.write_bytes(text.encode("utf-8"))
     print(f"Wrote {OUTPUT_PATH.relative_to(REPO_ROOT)} ({len(text.splitlines())} lines)")
     return 0
 
