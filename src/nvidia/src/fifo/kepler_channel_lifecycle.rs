@@ -83,6 +83,13 @@
 //! regardless of `_nv023551rm`; the predicate only gates the trailing
 //! `_nv023635rm(dev, 1)`, and its mask walk always advances.
 //!
+//! Trace tags are read from the exact `.rodata` relocation addends; 470
+//! rotates them one `0x20` slot before each body's own name: alloc uses
+//! `fifoChannelDestroyMem_GK104`, destroy uses `fifoReleaseChannel_GK104`,
+//! release uses `fifoCommitEngineContext_GK104`, HW-state alloc uses
+//! `fifoChannelAllocMem_GK104`, in-use uses `" "`, unpark uses
+//! `RECOGNIZED_ACCESS_TYPE`.
+//!
 //! Direct callees (all checked with `st_value`/size before reading):
 //! - Generic log / trace / assert helpers, modeled as backend calls:
 //!   `_nv023631rm` (`0x2f400`, 237 B, trace-nesting enter; the tag string is an
@@ -201,10 +208,10 @@ pub struct KeplerDeviceState {
     pub class_index: u32,
     /// `+0xe3a`: byte tested in `fifoChannelAllocMem` default-token selection.
     pub flag_e3a: bool,
-    /// `+0xad0`: qword masked by `RELEASE_SPECIAL_AD0_MASK` in release.
+    /// `+0xad0..+0xad7`: qword masked by `RELEASE_SPECIAL_AD0_MASK` in
+    /// release. Its byte `+0xad5` (bits 40..47) is derived by `byte_ad5`;
+    /// it is not stored as a separate field.
     pub field_ad0: u64,
-    /// `+0xad5`: byte tested in release's special path.
-    pub flag_ad5: bool,
     /// `+0xafe`: byte tested in release's special path.
     pub flag_afe: bool,
 }
@@ -217,9 +224,14 @@ impl KeplerDeviceState {
             class_index,
             flag_e3a: false,
             field_ad0: 0,
-            flag_ad5: false,
             flag_afe: false,
         }
+    }
+
+    /// Byte `+0xad5` (bits 40..47 of `field_ad0`), tested by release's
+    /// special-path guard.
+    pub const fn byte_ad5(&self) -> u8 {
+        ((self.field_ad0 >> 40) & 0xff) as u8
     }
 }
 
@@ -1029,7 +1041,7 @@ pub fn fifo_release_channel_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
 ) -> NvStatus {
     if channel.flag_504 == 1
         && (device.field_ad0 & RELEASE_SPECIAL_AD0_MASK) == 0
-        && !device.flag_ad5
+        && device.byte_ad5() == 0
         && !device.flag_afe
     {
         let selectors = [1u32, 2, 4];
@@ -1452,6 +1464,8 @@ mod tests {
         mem_alloc_backing: u64,
         mem_extend_status: NvStatus,
         mem_extend_write: Option<u64>,
+        mem_extend_second_write: Option<u64>,
+        mem_extend_calls: u32,
         mem_get68: u32,
         mem_set6c_status: NvStatus,
         mem_bind_status: NvStatus,
@@ -1502,6 +1516,8 @@ mod tests {
                 mem_alloc_backing: 0x3000,
                 mem_extend_status: NvStatus::OK,
                 mem_extend_write: None,
+                mem_extend_second_write: None,
+                mem_extend_calls: 0,
                 mem_get68: 0,
                 mem_set6c_status: NvStatus::OK,
                 mem_bind_status: NvStatus::OK,
@@ -1845,7 +1861,13 @@ mod tests {
                 offset,
                 size,
             });
-            if let Some(value) = self.mem_extend_write {
+            self.mem_extend_calls += 1;
+            let write = if self.mem_extend_calls == 2 {
+                self.mem_extend_second_write.or(self.mem_extend_write)
+            } else {
+                self.mem_extend_write
+            };
+            if let Some(value) = write {
                 *slot = value;
             }
             self.status_after(index, self.mem_extend_status)
@@ -2642,7 +2664,7 @@ mod tests {
     fn release_channel_special_probe_skip_guards() {
         for mutate in [
             (|d: &mut KeplerDeviceState| d.field_ad0 = RELEASE_SPECIAL_AD0_MASK),
-            (|d: &mut KeplerDeviceState| d.flag_ad5 = true),
+            (|d: &mut KeplerDeviceState| d.field_ad0 = 1u64 << 40),
             (|d: &mut KeplerDeviceState| d.flag_afe = true),
         ] {
             let mut dev = device(0x20);
@@ -2669,6 +2691,34 @@ mod tests {
             .calls
             .iter()
             .any(|call| matches!(call, Call::S920 { .. })));
+    }
+
+    #[test]
+    fn release_channel_derives_ad5_byte_from_ad0_qword() {
+        let ctl = control();
+        let mut channel = KeplerChannelState::new();
+        channel.flag_504 = 1;
+        // Byte +0xad5 is bits 40..47: value 0xff << 40 must skip the probes
+        // even though the masked byte range 24..39 is clear.
+        let mut with_ad5 = device(0x20);
+        with_ad5.field_ad0 = 0xff_u64 << 40;
+        assert_eq!(with_ad5.byte_ad5(), 0xff);
+        let mut rec = Recorder::new();
+        rec.s920 = true;
+        let _ = fifo_release_channel_gk104(&mut rec, &with_ad5, &ctl, &mut channel);
+        assert!(!rec
+            .calls
+            .iter()
+            .any(|call| matches!(call, Call::S920 { .. })));
+
+        // Byte +0xad6 is not tested by 470; probes still run.
+        let mut with_ad6 = device(0x20);
+        with_ad6.field_ad0 = 0xff_u64 << 48;
+        assert_eq!(with_ad6.byte_ad5(), 0);
+        let mut rec = Recorder::new();
+        rec.s920 = true;
+        let _ = fifo_release_channel_gk104(&mut rec, &with_ad6, &ctl, &mut channel);
+        assert_eq!(rec.calls[0], Call::S920 { selector: 1 });
     }
 
     #[test]
@@ -3133,6 +3183,7 @@ mod tests {
         rec.s930 = 0x111;
         rec.list_values = vec![(0, 0x5555)];
         rec.mem_extend_write = Some(0x4000);
+        rec.mem_extend_second_write = Some(0x5000);
         rec.fail_at = Some(20);
         rec.fail_status = NvStatus(0x51);
         assert_eq!(
@@ -3159,7 +3210,33 @@ mod tests {
             expected_tail.as_slice()
         );
         assert!(!rec.calls.contains(&Call::S8a0));
-        assert_eq!(channel.mem_628[0], 0x4000);
+        assert_eq!(channel.mem_628[0], 0x5000);
         assert_eq!(channel.channel_mem[0].unwrap().mapping, 0x4000);
+        assert_eq!(channel.channel_mem[0].unwrap().backing, 0x3000);
+
+        // Explicit teardown releases each surviving resource exactly once.
+        rec.fail_at = None;
+        let before_teardown = rec.calls.len();
+        fifo_channel_destroy_mem_gk104(&mut rec, &dev, Some(&mut channel));
+        let expected_teardown = vec![
+            marker(0, 1, 1, KeplerTraceTag::FifoReleaseChannel),
+            Call::ObjectControl(device_ref()),
+            Call::ObjectIndex(device_ref()),
+            Call::MemUnmap(0x5000),
+            Call::MemRelease(0x5000),
+            Call::ObjectIndex(device_ref()),
+            Call::MemUnmap(0x4000),
+            Call::MemRelease(0x4000),
+            Call::MemUnmap(0x3000),
+            Call::MemRelease(0x3000),
+            Call::ObjectIndex(device_ref()),
+            marker(0, 1, 0, KeplerTraceTag::FifoReleaseChannel),
+        ];
+        assert_eq!(&rec.calls[before_teardown..], expected_teardown.as_slice());
+        assert_eq!(channel.mem_628[0], 0);
+        let slot = channel.channel_mem[0].unwrap();
+        assert_eq!(slot.mapping, 0);
+        assert_eq!(slot.backing, 0);
+        assert_eq!(channel.mem_5e8[0], 0);
     }
 }
