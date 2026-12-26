@@ -804,17 +804,7 @@ pub fn fifo_channel_alloc_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
                         channel.log_2f8.value_10,
                         0,
                     );
-                    if loop_mode != 0 {
-                        backend.trace_release(device, 1);
-                    }
-                    backend.trace_marker(
-                        device,
-                        loop_mode,
-                        1,
-                        0,
-                        KeplerTraceTag::FifoChannelDestroyMem,
-                    );
-                    let _ = backend.object_control(device.object);
+                    finish_alloc_tail(backend, device, loop_mode);
                     return NvStatus::OK;
                 }
             };
@@ -898,30 +888,27 @@ pub fn fifo_channel_alloc_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
         }
 
         if loop_mode == 0 {
-            backend.trace_marker(device, 0, 1, 0, KeplerTraceTag::FifoChannelDestroyMem);
-            let _ = backend.object_control(device.object);
+            finish_alloc_tail(backend, device, loop_mode);
             return NvStatus::OK;
         }
         match next_class_object(backend, mask, &mut iter_cursor) {
             Some(next) => obj = next,
             None => {
-                backend.trace_release(device, 1);
-                backend.trace_marker(device, 1, 1, 0, KeplerTraceTag::FifoChannelDestroyMem);
-                let _ = backend.object_control(device.object);
+                finish_alloc_tail(backend, device, loop_mode);
                 return NvStatus::OK;
             }
         }
     }
 }
 
-/// Error cleanup shared by `fifoChannelAllocMem` failure paths that reach
-/// `3cc0d8`: optional release, marker, ignored control lookup, two logs.
-fn finish_alloc_error<B: KeplerChannelLifecycleBackend + ?Sized>(
+/// Shared closing tail of `fifo_channel_alloc_mem_gk104` for normal loop
+/// exits, the null-slot early return and error cleanup: optional trace
+/// release, marker `(loop_mode, 1, 0)` and the ignored control lookup.
+fn finish_alloc_tail<B: KeplerChannelLifecycleBackend + ?Sized>(
     backend: &mut B,
     device: &KeplerDeviceState,
     loop_mode: u8,
-    status: NvStatus,
-) -> NvStatus {
+) {
     if loop_mode != 0 {
         backend.trace_release(device, 1);
     }
@@ -933,6 +920,17 @@ fn finish_alloc_error<B: KeplerChannelLifecycleBackend + ?Sized>(
         KeplerTraceTag::FifoChannelDestroyMem,
     );
     let _ = backend.object_control(device.object);
+}
+
+/// Error cleanup shared by `fifoChannelAllocMem` failure paths that reach
+/// `3cc0d8`: optional release, marker, ignored control lookup, two logs.
+fn finish_alloc_error<B: KeplerChannelLifecycleBackend + ?Sized>(
+    backend: &mut B,
+    device: &KeplerDeviceState,
+    loop_mode: u8,
+    status: NvStatus,
+) -> NvStatus {
+    finish_alloc_tail(backend, device, loop_mode);
     backend.log(LOG_MODULE, 0x0bc70000, 0, 0, 0);
     backend.log(LOG_MODULE, 0x0bd10000, 0, 0, 0);
     status
