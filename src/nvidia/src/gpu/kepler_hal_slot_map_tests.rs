@@ -94,11 +94,11 @@ fn gk106_gk107_masks_and_uncovered_slots() {
         assert!(find_chip_override(slot, GK107_CHIP_MASK).is_none());
     }
     // The restored word-0 candidates at previously uncovered slots stay GK10x.
-    let slot_718 = find_chip_override_slots(0x718, GK104_CHIP_MASK)
-        .any(|e| same(e.symbol, "_nv013756rm"));
+    let slot_718 =
+        find_chip_override_slots(0x718, GK104_CHIP_MASK).any(|e| same(e.symbol, "_nv013756rm"));
     assert!(slot_718);
-    let slot_738 = find_chip_override_slots(0x738, GK104_CHIP_MASK)
-        .any(|e| same(e.symbol, "_nv014086rm"));
+    let slot_738 =
+        find_chip_override_slots(0x738, GK104_CHIP_MASK).any(|e| same(e.symbol, "_nv014086rm"));
     assert!(slot_738);
 }
 
