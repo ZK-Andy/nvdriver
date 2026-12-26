@@ -620,6 +620,7 @@ def render_rust(common: list[dict], branches: list[dict], cmp_imm: list[int]) ->
     add("//! * `KeplerHalObject::Chain003054`: `_nv003054rm` calls `_nv003060rm`.")
     add("//! * `KeplerHalObject::Chain003585`: `_nv003585rm` -> `_nv002877rm` -> `_nv003108rm`.")
     add("//! * `KeplerHalObject::Chain003566`: `_nv003566rm` -> `_nv002867rm` -> `_nv003088rm`.")
+    add("//!")
     add("//! The chains were cross-checked against the 470 `.text` `PC32`/`32S` call and")
     add("//! store relocations and the read-only installer-chain audit report.")
     add("//!")

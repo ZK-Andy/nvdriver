@@ -52,6 +52,7 @@
 //! * `KeplerHalObject::Chain003054`: `_nv003054rm` calls `_nv003060rm`.
 //! * `KeplerHalObject::Chain003585`: `_nv003585rm` -> `_nv002877rm` -> `_nv003108rm`.
 //! * `KeplerHalObject::Chain003566`: `_nv003566rm` -> `_nv002867rm` -> `_nv003088rm`.
+//!
 //! The chains were cross-checked against the 470 `.text` `PC32`/`32S` call and
 //! store relocations and the read-only installer-chain audit report.
 //!

@@ -87,12 +87,19 @@ fn gk106_gk107_masks_and_uncovered_slots() {
     let alloc = "_nv020206rm";
     assert!(find_chip_override_slots(0x538, GK106_CHIP_MASK).any(|e| same(e.symbol, alloc)));
     assert!(find_chip_override_slots(0x538, GK107_CHIP_MASK).any(|e| same(e.symbol, alloc)));
-    // Slots not covered by any locally attributed GK10x branch stay None for all three.
-    for slot in [0x718_u16, 0x738_u16] {
+    // Slots with no extracted override candidate stay None for all three chips.
+    for slot in [0x81_u16, 0xffff_u16] {
         assert!(find_chip_override(slot, GK104_CHIP_MASK).is_none());
         assert!(find_chip_override(slot, GK106_CHIP_MASK).is_none());
         assert!(find_chip_override(slot, GK107_CHIP_MASK).is_none());
     }
+    // The restored word-0 candidates at previously uncovered slots stay GK10x.
+    let slot_718 = find_chip_override_slots(0x718, GK104_CHIP_MASK)
+        .any(|e| same(e.symbol, "_nv013756rm"));
+    assert!(slot_718);
+    let slot_738 = find_chip_override_slots(0x738, GK104_CHIP_MASK)
+        .any(|e| same(e.symbol, "_nv014086rm"));
+    assert!(slot_738);
 }
 
 #[test]
@@ -149,8 +156,8 @@ fn word_one_gate_is_not_attributed_to_gk10x() {
     ];
     for (slot, symbol) in word_one_only {
         for chip_mask in [GK104_CHIP_MASK, GK106_CHIP_MASK, GK107_CHIP_MASK] {
-            let found = find_chip_override_slots(slot, chip_mask)
-                .any(|entry| same(entry.symbol, symbol));
+            let found =
+                find_chip_override_slots(slot, chip_mask).any(|entry| same(entry.symbol, symbol));
             assert!(!found, "word-1 branch attributed to GK10x");
         }
     }
