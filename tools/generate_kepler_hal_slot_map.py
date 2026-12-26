@@ -9,7 +9,7 @@ target code, and never uses Ghidra addresses from analysis text files.
 Modes:
   default   write src/nvidia/src/gpu/kepler_hal_slot_map.rs
   --check   regenerate in memory and byte-compare with the committed file;
-            exit 1 on mismatch, exit 2 cleanly if the 470 binary is absent.
+            exit 1 on mismatch, exit 77 (SKIP) if the 470 binary is absent.
 """
 
 from __future__ import annotations
@@ -912,7 +912,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="verify committed generated file matches; exit 2 if oracle missing",
+        help="verify committed generated file matches; exit 77 if oracle missing",
     )
     args = parser.parse_args(argv)
 
@@ -922,7 +922,7 @@ def main(argv: list[str] | None = None) -> int:
             f"470 oracle not found at {binary}; skipping Kepler HAL slot map check",
             file=sys.stderr,
         )
-        return 2
+        return 77
 
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     if digest != EXPECTED_SHA256:
