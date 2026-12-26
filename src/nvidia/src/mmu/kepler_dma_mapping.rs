@@ -209,7 +209,8 @@ pub struct GpuNodeView {
 pub struct VasNodeView {
     /// `[[vas+0x170]+0x170]` handle passed as `_nv019009rm` wrapper `arg1`.
     pub query_inner: u64,
-    /// `[vas+0x170]` HAL table handle for slots `+0x3c0` and `+0x488`.
+    /// `[vas+0x170]` handle (note: the alloc `+0x3c0`/`+0x488` sequence uses the
+    /// GPU table `GpuNodeView::tbl_f28_170` via `[pGpu+0x1f28]` at `0x3193c4`/`0x3193cf`).
     pub tbl_170: u64,
     /// `[vas+0x274]` byte.
     pub flag_274: bool,
@@ -499,6 +500,11 @@ pub trait KeplerDmaBackend {
     fn va_limits_handle_f0(&mut self, va_ops: u64) -> u64;
     fn va_limit_80(&self, limits_handle: u64) -> u64;
     fn va_alloc_88(&mut self, va_ops: u64, req: &VaAllocRequest) -> Result<u64, u32>;
+    /// `VaOps` slot `+0x90` VA release; `flag` is 470's `edx` argument (`0` in
+    /// alloc cleanup / free body, `1` in buffer-map failure rollback). Whether
+    /// PTE teardown accompanies VA release belongs to the external VaOps body;
+    /// 470's three entry bodies issue no separate walker unmap on their own
+    /// loop-failure cleanup paths, and this model preserves that exact order.
     fn va_free_90(&mut self, va_ops: u64, va: u64, flag: u32);
     fn va_flags_c0(&mut self, va_ops: u64) -> u32;
     fn va_default_page_size_100(&mut self, va_ops: u64) -> u32;
@@ -515,7 +521,7 @@ pub trait KeplerDmaBackend {
     fn walker_flush_2f8(&mut self, mmu_owner: u64, gpu: u64, flag: u8);
     fn walker_end_200(&mut self, mmu_owner: u64, params: &PteMapParams);
     fn walker_range_arg25(&mut self, mmu_owner: u64, params: &PteMapParams) -> u32;
-    fn walker_b50_range(&mut self, mmu_owner: u64, params: &PteMapParams) -> u32;
+    fn walker_b50_range(&mut self, req: &WalkerMapRequest<'_>) -> u32;
     fn walker_b50_cb_count(&mut self, mmu_owner: u64, params: &PteMapParams) -> u32;
     fn walker_prepass_874(&mut self, mmu_owner: u64, gpu: u64, start: u64, end: u64) -> u32;
 
@@ -1090,6 +1096,10 @@ fn map_worker(backend: &mut impl KeplerDmaBackend, req: &WorkerArgs) -> u32 {
                         break;
                     }
                 }
+                // Stock parity: `_nv019032rm` at `0x317fd5` does `lea r14d,[r15+1]`
+                // and at `0x318033` does `add r15d,r14d` (bytes `45 01 f7`),
+                // i.e. `r15 += r14` (not `r15 = r14`). Some non-contiguous pairs
+                // can be skipped by this accumulation in 470; preserved verbatim.
                 outer_base = outer_base.wrapping_add(r14);
                 if outer_base >= count {
                     break;
@@ -1262,7 +1272,15 @@ fn map_worker(backend: &mut impl KeplerDmaBackend, req: &WorkerArgs) -> u32 {
         }
         return NV_STATUS_OK;
     }
-    let st = backend.walker_b50_range(mmu_owner, &params);
+    let st = backend.walker_b50_range(&WalkerMapRequest {
+        mmu_owner,
+        gpu: req.gpu,
+        start,
+        end,
+        params: &params,
+        template_words: &words,
+        flag: 0, // the b50 range-walk branch has no `flag_r9` map argument
+    });
     if st != 0 {
         log_debug(backend, 0x07e3_0000, false);
         backend.debug_event(DmaDebugEvent::Assert { status: st });
@@ -1728,6 +1746,11 @@ fn alloc_body(
             }
             Ok(va) => desc.va = va,
         }
+        // Stock parity for both checks (`0x31968b` jne `0x31a41b`, `0x31969b` ja
+        // `0x31a416`): `0x31a42c` stores status `0x40` then `0x31a433` executes
+        // `jmp 0x319078` (`e9 40 ec ff ff`), which lands AFTER the `va_free`
+        // block at `0x31905f..0x319070` and frees only `desc` (`0x31907b`).
+        // Do not convert to `OwnedAndVa` (AGENTS.md stock parity wins).
         if (desc.va & desc.page_30.wrapping_sub(1)) != 0 {
             log_debug(backend, 0x0280_0000, true);
             return (NV_ERR_0X40, AllocCleanup::DescOnly);
@@ -2396,6 +2419,8 @@ mod tests {
         prepass_ret: u32,
         events: Vec<Ev>,
         last_map_words: [u32; 32],
+        arr_reads: Vec<u32>,
+        b50_args: Vec<(u64, u64, u32)>,
     }
 
     impl Default for Mock {
@@ -2508,6 +2533,8 @@ mod tests {
                 prepass_ret: 0,
                 events: Vec::new(),
                 last_map_words: [0; 32],
+                arr_reads: Vec::new(),
+                b50_args: Vec::new(),
             }
         }
     }
@@ -2588,6 +2615,7 @@ mod tests {
             self.interface_ret
         }
         fn array_entry(&mut self, _t: u64, index: u32, _heap: bool) -> u64 {
+            self.arr_reads.push(index);
             self.arr_base
                 .wrapping_add(u64::from(index).wrapping_mul(self.arr_step))
         }
@@ -2805,7 +2833,9 @@ mod tests {
         fn walker_range_arg25(&mut self, _m: u64, _p: &PteMapParams) -> u32 {
             self.range_arg25_ret
         }
-        fn walker_b50_range(&mut self, _m: u64, _p: &PteMapParams) -> u32 {
+        fn walker_b50_range(&mut self, req: &WalkerMapRequest<'_>) -> u32 {
+            self.b50_args
+                .push((req.start, req.end, req.template_words[1]));
             self.b50_range_ret
         }
         fn walker_b50_cb_count(&mut self, _m: u64, _p: &PteMapParams) -> u32 {
@@ -3700,5 +3730,83 @@ mod tests {
         // root flag_ab3 false -> root body skipped when mask != 0.
         assert_eq!(dma_free_mapping_gk104(&mut m2, &free_args()), NV_STATUS_OK);
         assert_eq!(m2.only_va_frees(), vec![(0x8000, 0)]);
+    }
+
+    #[test]
+    fn b50_range_receives_prepared_template_and_range_values() {
+        let run_with_flags = |pte_flags: u32| {
+            let mut m = Mock::default();
+            m.layout.f_136 = BfField {
+                and_mask: !0x8,
+                shift: 3,
+                byte_off: 4,
+                invert: 0,
+            };
+            m.layout.has_130 = true;
+            let a = DmaMapBufferArgs {
+                pte_flags,
+                ..map_args()
+            };
+            let mut out = 0u64;
+            assert_eq!(
+                dma_map_buffer_gk104(&mut m, &a, Some(&mut out)),
+                NV_STATUS_OK
+            );
+            assert_eq!(m.b50_args.len(), 1);
+            m.b50_args[0]
+        };
+        let (s_lo, e_lo, w_lo) = run_with_flags(0x0200_0000);
+        let (s_hi, e_hi, w_hi) = run_with_flags(0x8200_0000);
+        assert_eq!((s_lo, s_hi), (0x40_0000, 0x40_0000));
+        assert!(e_lo > s_lo && e_hi == e_lo);
+        // Bit 31 toggle reaches `f_136` in the prepared template passed to the callback.
+        assert_eq!(w_hi.wrapping_sub(w_lo), 0x8);
+    }
+
+    #[test]
+    fn contiguity_loop_matches_stock_r15_accumulation_index_sequence() {
+        let mut m = Mock::default();
+        m.md_over.insert(
+            131,
+            SubMdView {
+                page_size_10: 0x2000,
+                ..m.md_def
+            },
+        );
+        // Six-address pattern [0, 0x1000, 0x2000, 0x3000, 0x4000, 0x6000]
+        // expressed as an index-dependent lookup table via arr_step per pair:
+        // set step 0x1000 (pairs 0,1 and 2,3 pass, pair at 4 would fail if reached).
+        let arr = NvArrayView::init(0x555, 6);
+        let w = WorkerArgs {
+            gpu: 1,
+            vas: 10,
+            mem: 20,
+            sub_md: 131,
+            arg5: 0,
+            va_start: 0x2000,
+            va_end: 0x5fff,
+            flags: 0,
+            has_arr: true,
+            arr,
+            view_token: 0x555,
+            arg10: 0,
+            arg11: 0,
+            arg12: 0,
+            arg15: 0,
+            arg16: 0,
+            arg17: 0,
+            arg18: 0,
+            arg19: 0,
+            arg20: 1,
+            arg21: 0,
+            arg22: 0,
+            arg23: 0,
+            arg24: 0,
+            arg25: 0,
+        };
+        assert_eq!(map_worker(&mut m, &w), NV_STATUS_OK);
+        // Stock `r15 += r14` visits pairs (0,1) then (2,3) and ends (r15: 0->2->6 >= 6),
+        // so indices read are [0,1,2,3] (never index 4/5) — verified from 0x317fd5/0x318033.
+        assert_eq!(m.arr_reads, vec![0, 1, 2, 3]);
     }
 }
