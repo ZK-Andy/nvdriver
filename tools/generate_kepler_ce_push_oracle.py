@@ -672,8 +672,9 @@ def build_cases() -> list[dict]:
                     dst_virt=dv, dst_ap=9 if flags & 2 else 10, elem_size=elem_size, size=esize,
                     dst_addr=0x1_00001003 + flags * 16, flags_in=flags, host_a16f=(flags % 2) == 1)
     for cap in (0, 3, 8):
+        # Non-zero flags_in on cap=3 exercises flag non-mutation on Capacity + retry.
         add(14, f"memset-common-cap-{cap}", dst_virt=False, dst_ap=10, elem_size=4, size=16,
-            dst_addr=0x1000, out_cap=cap)
+            dst_addr=0x1000, out_cap=cap, flags_in=(1 if cap == 3 else 0))
 
     # fn 15: memset_1 — remap CONST_B low 8 bits, hardware handles sub-word/unaligned
     for i, val in enumerate([0, 1, 0xAB, 0xFF, 0x11223344]):
@@ -831,11 +832,14 @@ def gcc_env_clean() -> dict[str, str]:
 
 
 def parse_makefile_prereqs(mm_text: str) -> list[str]:
-    """Decode Makefile dependency list after the first unescaped ':'.
+    """Decode GCC -M Makefile prerequisites after the first unescaped colon.
 
-    Joins backslash-newline continuations, splits on unescaped whitespace, and
-    unescapes backslash-escaped characters (e.g. `with\\ space/a.h` -> one token
-    `with space/a.h`), so `--uvm-dir` paths containing spaces stay whole.
+    Follows GCC quote_string_for_make rules verified by round-trip against real
+    gcc -M output: line continuations become spaces; double dollar decodes to one
+    literal dollar; a space after an odd run of (2n+1) backslashes is an escaped
+    space preceded by n literal backslashes; backslashes before ordinary chars
+    stay literal; backslash-hash decodes to a literal hash sign. Unescaped
+    whitespace splits tokens; the pinned/system allowlist still rejects others.
     """
     text = mm_text.replace("\\\r\n", " ").replace("\\\n", " ")
     colon_idx = None
@@ -852,22 +856,49 @@ def parse_makefile_prereqs(mm_text: str) -> list[str]:
     if colon_idx is None:
         return []
 
-    prereq_part = text[colon_idx + 1:]
+    prereq = text[colon_idx + 1:]
     tokens: list[str] = []
     cur: list[str] = []
     i = 0
-    while i < len(prereq_part):
-        ch = prereq_part[i]
-        if ch == "\\" and i + 1 < len(prereq_part):
-            cur.append(prereq_part[i + 1])
+    n = len(prereq)
+    while i < n:
+        ch = prereq[i]
+        if ch == "\\":
+            j = i
+            while j < n and prereq[j] == "\\":
+                j += 1
+            k = j - i
+            if j < n and prereq[j] == " ":
+                cur.append("\\" * (k // 2))
+                if k % 2 == 1:
+                    cur.append(" ")
+                    i = j + 1
+                    continue
+                if cur:
+                    tokens.append("".join(cur))
+                    cur = []
+                i = j
+                continue
+            if j < n and prereq[j] == "#" and k % 2 == 1:
+                cur.append("\\" * (k // 2))
+                cur.append("#")
+                i = j + 1
+                continue
+            # Backslashes before ordinary characters are literal in GCC -M paths.
+            cur.append("\\" * k)
+            i = j
+            continue
+        if ch == "$" and i + 1 < n and prereq[i + 1] == "$":
+            cur.append("$")
             i += 2
             continue
         if ch.isspace():
             if cur:
                 tokens.append("".join(cur))
                 cur = []
-        else:
-            cur.append(ch)
+            i += 1
+            continue
+        cur.append(ch)
         i += 1
     if cur:
         tokens.append("".join(cur))

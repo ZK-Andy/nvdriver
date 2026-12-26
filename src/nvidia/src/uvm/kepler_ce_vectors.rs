@@ -4195,13 +4195,13 @@ pub static VECTORS: &[CeVector] = &[
     },
     CeVector {
         fn_id: 14, label: "memset-common-cap-3", err_kind: 3, asserted: false,
-        flags_in: 0x0, host_a16f: false, is_gk110_plus: true, ce_class: 0xa0b5,
+        flags_in: 0x1, host_a16f: false, is_gk110_plus: true, ce_class: 0xa0b5,
         dst_addr: 0x1000, dst_ap: 10, dst_virt: false, src_addr: 0x0, src_ap: 10, src_virt: false,
         size: 0x10, value: 0x11223344, payload: 0x0, elem_size: 4, out_cap: 3,
         ret_u32: 0x0, flags_out: 0x0,
         words: &[  // 13 words
         0x20018099, 0x00000000, 0x20028102, 0x00000000, 0x00001000, 0x20018106, 0x00000010, 0x200180c0,
-        0x00002582, 0x20010014, 0x00000000, 0x2001000b, 0x28000000,
+        0x00002581, 0x20010014, 0x00000000, 0x2001000b, 0x28000000,
         ],
     },
     CeVector {
