@@ -72,7 +72,10 @@
 //! its slots untouched. An adapter that owns memory or mappings must keep the
 //! allocation-time device eligibility stable through cleanup, or explicitly
 //! retain and reconcile handles of objects skipped by that filter before
-//! discarding or reusing the state.
+//! discarding or reusing the state. Allocation failures likewise do not roll
+//! back handles already written to the state: a caller must retain that state
+//! for teardown or reconcile the live handles itself (an error is not a
+//! rollback, and retrying allocation is not a recovery guarantee).
 //!
 //! Direct callees (all checked with `st_value`/size before reading):
 //! - Generic log / trace / assert helpers, modeled as backend calls:
@@ -607,6 +610,16 @@ fn channel_508(channel: Option<&KeplerChannelState>) -> u32 {
 /// Allocates/maps the per-device channel instance memory and configures it
 /// through the HAL, following the 470 branch, loop and cleanup order. The
 /// 470 argument `rcx` and `r9` are unused by the body.
+///
+/// Failure/partial-state contract: after the slot allocation call, a later
+/// failure (for example `_nv029606rm`, bind, slot `0x1a8`, either
+/// `_nv029554rm` call or HAL `0x8a0`) does not unmap or release the handles
+/// already written to `channel`; the `_nv029606rm` error path also returns
+/// before the usual cleanup markers. On any error the caller owns the state as
+/// it stands and must preserve it and run `fifo_channel_destroy_mem_gk104`
+/// under the original cleanup eligibility, or explicitly reconcile the live
+/// backing/mapping handles before discarding or retrying. Returning an error
+/// is not a rollback, and retrying allocation is not a recovery guarantee.
 pub fn fifo_channel_alloc_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     backend: &mut B,
     device: &KeplerDeviceState,
