@@ -541,6 +541,14 @@ enum MapPass1End {
 /// during rollback are logged and ignored. Stateful offline callers must
 /// reconcile/unmap affected devices or discard adapter state before retrying or
 /// reusing the aperture (pinned by `map_stock_raw_or_cf4_zero_parity`).
+///
+/// Rollback unmap ownership: the pass-2 slot-`0x2a8` target set is derived solely
+/// from the raw-OR accumulator and `bt` bit indices, so a slot-`0x2a8` callback
+/// can also name a peer this call never mapped (for example when a `+0xcf4` value
+/// sets a bit belonging to a pre-existing peer mapping). Modeled callback order
+/// does not prove mapping ownership: stateful HAL adapters must guard pre-existing
+/// mappings (e.g. reference-count or track per-call owners) before applying a
+/// rollback unmap effect, or reset/discard affected adapter state.
 pub fn bus_map_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
     _io: &mut B,
     hal: &mut H,
@@ -900,6 +908,16 @@ pub struct InitInstBlkArgs {
 /// a failed restore is logged with `OFFLINE_RESTORE_FAIL_CODE` = `0x06a1_4780`
 /// and callers must then reconcile or reset the selector adapter). Inner
 /// `Ok(NvStatus)` always carries 470/executed statuses.
+///
+/// Selector uncertainty contract on outer `Err`: because the HAL log callback is
+/// not guaranteed to surface diagnostics to the caller, an outer `Err(e)` from
+/// this function does not tell the caller whether the selector restore succeeded
+/// (both restored and failed restores can return the same `Err(e)`). Unless the
+/// caller can independently verify the selector after an outer `Err(e)`, it must
+/// treat the register selector as uncertain and re-establish a known baseline or
+/// reset/discard the selector adapter before unrelated register accesses. Retrying
+/// `bus_init_instblk_gk104` alone only reselects its own window and does not restore
+/// the original baseline for other consumers.
 pub fn bus_init_instblk_gk104<B: RegisterIo, H: BusApertureHal>(
     io: &mut B,
     hal: &mut H,
