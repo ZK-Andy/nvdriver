@@ -834,12 +834,18 @@ def gcc_env_clean() -> dict[str, str]:
 def parse_makefile_prereqs(mm_text: str) -> list[str]:
     """Decode GCC -M Makefile prerequisites after the first unescaped colon.
 
-    Follows GCC quote_string_for_make rules verified by round-trip against real
-    gcc -M output: line continuations become spaces; double dollar decodes to one
-    literal dollar; a space after an odd run of (2n+1) backslashes is an escaped
-    space preceded by n literal backslashes; backslashes before ordinary chars
-    stay literal; backslash-hash decodes to a literal hash sign. Unescaped
-    whitespace splits tokens; the pinned/system allowlist still rejects others.
+    Follows GCC quote_string_for_make rules verified by round-trip tests against
+    real gcc -M output on 14 special-character directory names:
+      - backslash-newline line continuations become a space;
+      - double dollar decodes to a single literal dollar sign;
+      - a space or tab after an odd run of (2n+1) backslashes is an escaped
+        whitespace character preceded by n literal backslashes;
+      - for hash sign, GCC adds exactly one escape backslash without doubling
+        prior backslashes, so k backslashes before '#' decode to (k-1) literal
+        backslashes plus '#';
+      - backslashes before other ordinary characters stay literal.
+    Unescaped whitespace splits tokens; the caller's pinned-path/system-include
+    allowlist still rejects paths outside allowed headers.
     """
     text = mm_text.replace("\\\r\n", " ").replace("\\\n", " ")
     colon_idx = None
@@ -868,10 +874,11 @@ def parse_makefile_prereqs(mm_text: str) -> list[str]:
             while j < n and prereq[j] == "\\":
                 j += 1
             k = j - i
-            if j < n and prereq[j] == " ":
+            if j < n and prereq[j] in (" ", "\t"):
+                ws = prereq[j]
                 cur.append("\\" * (k // 2))
                 if k % 2 == 1:
-                    cur.append(" ")
+                    cur.append(ws)
                     i = j + 1
                     continue
                 if cur:
@@ -879,12 +886,11 @@ def parse_makefile_prereqs(mm_text: str) -> list[str]:
                     cur = []
                 i = j
                 continue
-            if j < n and prereq[j] == "#" and k % 2 == 1:
-                cur.append("\\" * (k // 2))
+            if j < n and prereq[j] == "#" and k >= 1:
+                cur.append("\\" * (k - 1))
                 cur.append("#")
                 i = j + 1
                 continue
-            # Backslashes before ordinary characters are literal in GCC -M paths.
             cur.append("\\" * k)
             i = j
             continue

@@ -919,7 +919,6 @@ mod tests {
         out: &mut [u32],
         flags: &mut u32,
     ) -> Result<(usize, u32), KeplerCePushError> {
-        let mut local_flags = *flags;
         let dst = KeplerCeAddress {
             address: v.dst_addr,
             aperture: v.dst_ap,
@@ -930,43 +929,49 @@ mod tests {
             aperture: v.src_ap,
             is_virtual: v.src_virt,
         };
-        let res = match v.fn_id {
+        // Public operations receive caller `flags` directly so tests verify their
+        // own error contract. Only direct private-helper calls stage local flags
+        // to match the public wrappers' commit-on-Ok convention.
+        match v.fn_id {
             0 => init(out, v.ce_class),
             1 => offset_out(out, v.dst_addr),
             2 => offset_in_out(out, v.src_addr, v.dst_addr),
             3 => {
                 let mut cur = Cursor::new(out);
+                let mut local_flags = *flags;
                 let use_flush =
                     kepler_membar_before_semaphore(&mut cur, &mut local_flags, v.host_a16f);
-                cur.finish(u32::from(use_flush))
+                let res = cur.finish(u32::from(use_flush));
+                if res.is_ok() {
+                    *flags = local_flags;
+                }
+                res
             }
-            4 => semaphore_release(out, &mut local_flags, v.host_a16f, v.dst_addr, v.payload),
+            4 => semaphore_release(out, flags, v.host_a16f, v.dst_addr, v.payload),
             5 => semaphore_reduction_inc(
                 out,
-                &mut local_flags,
+                flags,
                 v.host_a16f,
                 v.is_gk110_plus,
                 v.dst_addr,
                 v.payload,
             ),
-            6 => semaphore_timestamp(out, &mut local_flags, v.host_a16f, v.dst_addr),
+            6 => semaphore_timestamp(out, flags, v.host_a16f, v.dst_addr),
             7 => {
                 let mut cur = Cursor::new(out);
+                let mut local_flags = *flags;
                 kepler_membar_after_transfer(&mut cur, &mut local_flags, v.host_a16f);
-                cur.finish(0)
+                let res = cur.finish(0);
+                if res.is_ok() {
+                    *flags = local_flags;
+                }
+                res
             }
             8 => ce_aperture(v.dst_ap).map(|target| (0, target)),
             9 => phys_mode(out, dst, src),
             10 => Ok((0, plc_mode())),
-            11 => memcopy(out, &mut local_flags, v.host_a16f, dst, src, v.size),
-            12 => memcopy_v_to_v(
-                out,
-                &mut local_flags,
-                v.host_a16f,
-                v.dst_addr,
-                v.src_addr,
-                v.size,
-            ),
+            11 => memcopy(out, flags, v.host_a16f, dst, src, v.size),
+            12 => memcopy_v_to_v(out, flags, v.host_a16f, v.dst_addr, v.src_addr, v.size),
             13 => {
                 let mut cur = Cursor::new(out);
                 let r = memset_push_phys_mode(&mut cur, dst);
@@ -974,49 +979,30 @@ mod tests {
             }
             14 => {
                 let mut cur = Cursor::new(out);
-                match memset_common_core(
+                let mut local_flags = *flags;
+                let r = memset_common_core(
                     &mut cur,
                     &mut local_flags,
                     v.host_a16f,
                     dst,
                     v.size,
                     v.elem_size,
-                ) {
+                );
+                let res = match r {
                     Ok(()) => cur.finish(0),
                     Err(e) => Err(e),
+                };
+                if res.is_ok() {
+                    *flags = local_flags;
                 }
+                res
             }
-            15 => memset_1(
-                out,
-                &mut local_flags,
-                v.host_a16f,
-                dst,
-                v.value as u8,
-                v.size,
-            ),
-            16 => memset_4(
-                out,
-                &mut local_flags,
-                v.host_a16f,
-                dst,
-                v.value as u32,
-                v.size,
-            ),
-            17 => memset_8(out, &mut local_flags, v.host_a16f, dst, v.value, v.size),
-            18 => memset_v_4(
-                out,
-                &mut local_flags,
-                v.host_a16f,
-                v.dst_addr,
-                v.value as u32,
-                v.size,
-            ),
+            15 => memset_1(out, flags, v.host_a16f, dst, v.value as u8, v.size),
+            16 => memset_4(out, flags, v.host_a16f, dst, v.value as u32, v.size),
+            17 => memset_8(out, flags, v.host_a16f, dst, v.value, v.size),
+            18 => memset_v_4(out, flags, v.host_a16f, v.dst_addr, v.value as u32, v.size),
             other => panic!("unexpected fn_id {other}"),
-        };
-        if res.is_ok() {
-            *flags = local_flags;
         }
-        res
     }
 
     #[test]
