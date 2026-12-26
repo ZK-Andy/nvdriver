@@ -84,6 +84,7 @@ check:
 	cd $(ROOT) && $(CARGO) clippy --workspace --all-targets -- -D warnings
 	cd $(ROOT) && $(CARGO) test --workspace --lib
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
+	cd $(ROOT) && python3 tools/generate_kepler_hal_slot_map.py --check || test $$? -eq 2
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
