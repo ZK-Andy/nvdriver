@@ -1638,18 +1638,12 @@ pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
     Ok(NvStatus(saved_status))
 }
 
-fn bar1_rollback_d21a0<H: BusApertureRmHal>(
+fn bar1_for_each_sibling<H: BusApertureRmHal>(
     hal: &mut H,
-    dev_state: &mut KeplerDeviceState,
-    bus: &KeplerBusState,
     dev: ObjHandle,
-    bar_idx: u32,
-    err: u32,
-    entry: &mut KeplerBar1Slot,
-) -> Result<NvStatus, NvStatus> {
-    // Slot 0x2c0 (`_nv013800rm` at `0xd29c7`) stores 0 to `[entry+0x18]` on teardown.
-    hal.bar1_slot_2c0(dev, bus.hal_table_170, bar_idx, &mut entry.field_18);
-    let class_idx = dev_state.class_index_d04;
+    class_idx: u32,
+    mut visit: impl FnMut(&mut H, ObjHandle),
+) {
     let mut cursor = 0u32;
     let mask: u32;
     let saved_al: u32;
@@ -1673,8 +1667,7 @@ fn bar1_rollback_d21a0<H: BusApertureRmHal>(
     loop {
         let skip = mask != 0 && !hal.dev_active_120(cur) && hal.dev_flag_ab3(cur) == 0;
         if !skip {
-            let tbl = hal.vt_1fb0_170(cur);
-            hal.bar1_slot_518(cur, tbl);
+            visit(hal, cur);
         }
         let next = hal.nv023586rm(mask, &mut cursor);
         if next == 0 {
@@ -1687,6 +1680,23 @@ fn bar1_rollback_d21a0<H: BusApertureRmHal>(
         hal.nv023635rm(dev, 1);
     }
     hal.nv023631rm(dev, 1, 1, 0, LABEL_BAR1);
+}
+
+fn bar1_rollback_d21a0<H: BusApertureRmHal>(
+    hal: &mut H,
+    dev_state: &mut KeplerDeviceState,
+    bus: &KeplerBusState,
+    dev: ObjHandle,
+    bar_idx: u32,
+    err: u32,
+    entry: &mut KeplerBar1Slot,
+) -> Result<NvStatus, NvStatus> {
+    // Slot 0x2c0 (`_nv013800rm` at `0xd29c7`) stores 0 to `[entry+0x18]` on teardown.
+    hal.bar1_slot_2c0(dev, bus.hal_table_170, bar_idx, &mut entry.field_18);
+    bar1_for_each_sibling(hal, dev, dev_state.class_index_d04, |hal, cur| {
+        let tbl = hal.vt_1fb0_170(cur);
+        hal.bar1_slot_518(cur, tbl);
+    });
     dev_state.bar1_state_e70 = 0;
     Ok(NvStatus(err))
 }
@@ -1706,42 +1716,9 @@ fn bar1_finalize_d1f00<H: BusApertureRmHal>(
         return Ok(NvStatus(NV_OK));
     }
 
-    let class_idx = dev_state.class_index_d04;
-    let mut cursor = 0u32;
-    let mask: u32;
-    let saved_al: u32;
-    let mut cur;
-    if class_idx == 0x20 {
-        hal.nv023631rm(dev, 1, 1, 1, LABEL_BAR1);
-        mask = 0;
-        saved_al = 0;
-        cur = dev;
-    } else {
-        let cm = hal.nv023556rm(class_idx);
-        let r1 = hal.nv023587rm(dev);
-        mask = 0xffff_fffeu32.rotate_left(hal.dev_cf4(r1)) & cm;
-        saved_al = u32::from(hal.nv023551rm(dev));
-        hal.nv023631rm(dev, 1, 1, 1, LABEL_BAR1);
-        cur = hal.nv023587rm(dev);
-        hal.nv023635rm(dev, 0);
-    }
-
-    loop {
-        let skip = mask != 0 && !hal.dev_active_120(cur) && hal.dev_flag_ab3(cur) == 0;
-        if !skip {
-            hal.bar1_write_sibling_info(cur, bar1_base, bar1_45b8);
-        }
-        let next = hal.nv023586rm(mask, &mut cursor);
-        if next == 0 {
-            break;
-        }
-        cur = next;
-    }
-
-    if saved_al != 0 {
-        hal.nv023635rm(dev, 1);
-    }
-    hal.nv023631rm(dev, 1, 1, 0, LABEL_BAR1);
+    bar1_for_each_sibling(hal, dev, dev_state.class_index_d04, |hal, cur| {
+        hal.bar1_write_sibling_info(cur, bar1_base, bar1_45b8);
+    });
     dev_state.bar1_state_e70 = 0;
     Ok(NvStatus(NV_OK))
 }
