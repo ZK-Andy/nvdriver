@@ -84,8 +84,6 @@ check:
 	cd $(ROOT) && $(CARGO) clippy --workspace --all-targets -- -D warnings
 	cd $(ROOT) && $(CARGO) test --workspace --lib
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
-	cd $(ROOT) && test -f tools/generate_kepler_hal_slot_map.py
-	cd $(ROOT) && python3 tools/generate_kepler_hal_slot_map.py --check || test $$? -eq 2
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
@@ -164,7 +162,11 @@ check:
 	else \
 		echo "NOTE: skipping maintainer binary/header oracles (set NV_RS_ANALYSIS_ROOT to run 'make check-maintainer')"; \
 	fi
+# The Kepler 470 slot-map check needs the 470 nv-kernel.o_binary
+# (NV_RS_KEPLER_470_OBJECT); exit code 2 skips it when that oracle is absent.
 check-maintainer:
+	cd $(ROOT) && test -f tools/generate_kepler_hal_slot_map.py
+	cd $(ROOT) && python3 tools/generate_kepler_hal_slot_map.py --check || test $$? -eq 2
 	cd $(ROOT) && python3 tools/generate_gpfifo_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_native_gpfifo_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_native_method_size_oracle.py --check
