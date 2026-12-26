@@ -7,9 +7,12 @@
 //! command dwords into a caller-supplied `&mut [u32]` and return
 //! `Ok((words_written, c_return_u32))` (`c_return_u32` is `0` for C `void`
 //! functions, `launch_dma_src_dst_type` for `phys_mode`). `plc_mode()` has no push
-//! side effect in 470 and returns `u32` directly. On `Err(InvalidArgument)` from
-//! entry preflights `out` and `flags` are untouched; on `Err(Capacity)` a bounded
-//! cursor never writes out of bounds or panics (caller discards partial data).
+//! side effect in 470 and returns `u32` directly. On `Err(InvalidArgument)` or
+//! `Err(Unsupported)` all argument preflights run before any write, so `out` and
+//! `flags` are untouched. On `Err(Capacity)` a bounded cursor never writes out of
+//! bounds or panics, and flag consumption is committed only on `Ok`, so caller
+//! `flags` are also unchanged and a retry with a larger slice emits identical
+//! launch words.
 //! No heap, no large stack arrays, no floating point, stack frame far below 1 KiB.
 //!
 //! ## `[A]` Static RM binary cross-check (Craft Anything MCP, target `t_f1a669292097`)
@@ -140,17 +143,19 @@
 //! - C `asserted == true` on caller preconditions (aperture not VID/SYS, memset_4/8
 //!   `size % 4`/`% 8 != 0`, or 8-bit `OFFSET_*_UPPER` / `SET_SEMAPHORE_A` `UPPER`
 //!   field overflow `NvOffset_HI32(x) > 0xff`): Rust returns
-//!   `Err(KeplerCePushError::InvalidArgument)` (`err_kind == 1`). When a later chunk
-//!   of `memcopy`/`memset` crosses `hi32 == 0xff`, the inner `offset_*` preflight
-//!   returns `Err(InvalidArgument)` at that chunk without panicking.
+//!   `Err(KeplerCePushError::InvalidArgument)` (`err_kind == 1`). Every chunk's
+//!   address is preflighted by `validate_chunk_addrs` before the first write, so
+//!   even a later chunk crossing `hi32 == 0xff` fails atomically with `out` and
+//!   `flags` unchanged and without panicking.
 //! - `semaphore_reduction_inc` with `!is_gk110_plus`: C asserts
 //!   `uvm_gpu_is_gk110_plus(gpu)` then continues pushing reduction words; Rust
 //!   returns `Err(KeplerCePushError::Unsupported)` (`err_kind == 2`), taking
 //!   precedence over `InvalidArgument` if both preconditions fail.
 //! - Insufficient `out` slice length: `Err(KeplerCePushError::Capacity)`
 //!   (`err_kind == 3`, C `asserted == false` because C's `UVM_MAX_PUSH_SIZE` push
-//!   ring is large). Tests also re-run every `Capacity` case with a full buffer to
-//!   confirm its C word stream matches Rust `Ok`.
+//!   ring is large). Caller `flags` stay unchanged on `Capacity`; tests retry every
+//!   `Capacity` case with the same `flags` and a full buffer and confirm the C
+//!   word stream, `ret_u32` and `flags_out` match a direct call.
 //!
 //! ## `[O]` Offline verification only (not executed on silicon)
 //! All differential checks run offline in `cargo test` from committed vectors
@@ -350,6 +355,41 @@ fn hi32_fits_u8(value: u64) -> bool {
     (value >> 32) <= 0xFF
 }
 
+/// Preflight every chunk start address of the C `do { ... } while (size > 0)`
+/// loop before emitting words or consuming flags. `size` is in C loop elements
+/// (bytes for `memcopy`, element count for `memset_common`); `stride_per_elem`
+/// is the byte stride per unit (`1` for `memcopy`, `memset_element_size` for memset).
+fn validate_chunk_addrs(
+    mut addr: u64,
+    mut size: u64,
+    stride_per_elem: u64,
+) -> Result<(), KeplerCePushError> {
+    loop {
+        if !hi32_fits_u8(addr) {
+            return Err(KeplerCePushError::InvalidArgument);
+        }
+        let chunk = core::cmp::min(size, MAX_SINGLE_TRANSFER) as u32;
+        addr = addr.wrapping_add(u64::from(chunk).wrapping_mul(stride_per_elem));
+        size -= u64::from(chunk);
+        if size == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Commit a `flags` local copy to the caller only when the operation succeeded,
+/// so `Capacity` (or any `Err`) never leaves partially consumed push flags.
+fn commit_flags(
+    res: Result<(usize, u32), KeplerCePushError>,
+    flags: &mut u32,
+    local_flags: u32,
+) -> Result<(usize, u32), KeplerCePushError> {
+    if res.is_ok() {
+        *flags = local_flags;
+    }
+    res
+}
+
 fn host_wait_for_idle(cur: &mut Cursor<'_>, host_a16f: bool) {
     // `uvm_kepler_host.c:32-40`: A06F pushes SET_REFERENCE=0, A16F pushes WFI=0.
     if host_a16f {
@@ -492,6 +532,10 @@ fn memset_common_core(
     mut size: u64,
     memset_element_size: u64,
 ) -> Result<(), KeplerCePushError> {
+    if !dst.is_virtual {
+        ce_aperture(dst.aperture)?;
+    }
+    validate_chunk_addrs(dst.address, size, memset_element_size)?;
     let launch_dma_dst_type = memset_push_phys_mode(cur, dst)?;
     let launch_dma_plc_mode = plc_mode();
     let mut first_operation = true;
@@ -535,11 +579,16 @@ fn memcopy_core(
     cur: &mut Cursor<'_>,
     flags: &mut u32,
     host_a16f: bool,
-    mut dst: KeplerCeAddress,
-    mut src: KeplerCeAddress,
-    mut size: u64,
+    dst: KeplerCeAddress,
+    src: KeplerCeAddress,
+    size: u64,
 ) -> Result<(), KeplerCePushError> {
+    validate_chunk_addrs(src.address, size, 1)?;
+    validate_chunk_addrs(dst.address, size, 1)?;
     let launch_dma_src_dst_type = phys_mode_core(cur, dst, src)?;
+    let mut dst_address = dst.address;
+    let mut src_address = src.address;
+    let mut size = size;
     let launch_dma_plc_mode = plc_mode();
     let mut first_operation = true;
 
@@ -552,7 +601,7 @@ fn memcopy_core(
                 LAUNCH_DATA_NON_PIPELINED
             };
 
-        offset_in_out_core(cur, src.address, dst.address)?;
+        offset_in_out_core(cur, src_address, dst_address)?;
         cur.push_ce1(CE_LINE_LENGTH_IN, copy_this_time);
         cur.push_ce1(
             CE_LAUNCH_DMA,
@@ -563,8 +612,8 @@ fn memcopy_core(
                 | pipelined_value,
         );
 
-        dst.address = dst.address.wrapping_add(u64::from(copy_this_time));
-        src.address = src.address.wrapping_add(u64::from(copy_this_time));
+        dst_address = dst_address.wrapping_add(u64::from(copy_this_time));
+        src_address = src_address.wrapping_add(u64::from(copy_this_time));
         size -= u64::from(copy_this_time);
         first_operation = false;
         if size == 0 {
@@ -614,8 +663,9 @@ pub fn semaphore_release(
     if !hi32_fits_u8(gpu_va) {
         return Err(KeplerCePushError::InvalidArgument);
     }
+    let mut local_flags = *flags;
     let mut cur = Cursor::new(out);
-    let use_flush = kepler_membar_before_semaphore(&mut cur, flags, host_a16f);
+    let use_flush = kepler_membar_before_semaphore(&mut cur, &mut local_flags, host_a16f);
     cur.push_ce3(
         A0B5_SET_SEMAPHORE_A,
         (gpu_va >> 32) as u32,
@@ -631,7 +681,7 @@ pub fn semaphore_release(
         CE_LAUNCH_DMA,
         flush_value | LAUNCH_SEM_RELEASE_ONE_WORD, // DATA_TRANSFER_TYPE NONE = 0
     );
-    cur.finish(0)
+    commit_flags(cur.finish(0), flags, local_flags)
 }
 
 /// `uvm_kepler_ce.c:100-126`. `is_gk110_plus` models `uvm_gpu_is_gk110_plus(gpu)`.
@@ -649,8 +699,9 @@ pub fn semaphore_reduction_inc(
     if !hi32_fits_u8(gpu_va) {
         return Err(KeplerCePushError::InvalidArgument);
     }
+    let mut local_flags = *flags;
     let mut cur = Cursor::new(out);
-    let use_flush = kepler_membar_before_semaphore(&mut cur, flags, host_a16f);
+    let use_flush = kepler_membar_before_semaphore(&mut cur, &mut local_flags, host_a16f);
     cur.push_ce3(
         A0B5_SET_SEMAPHORE_A,
         (gpu_va >> 32) as u32,
@@ -670,7 +721,7 @@ pub fn semaphore_reduction_inc(
             | LAUNCH_REDUCTION_UNSIGNED
             | LAUNCH_REDUCTION_ENABLE,
     );
-    cur.finish(0)
+    commit_flags(cur.finish(0), flags, local_flags)
 }
 
 /// `uvm_kepler_ce.c:128-147`.
@@ -683,8 +734,9 @@ pub fn semaphore_timestamp(
     if !hi32_fits_u8(gpu_va) {
         return Err(KeplerCePushError::InvalidArgument);
     }
+    let mut local_flags = *flags;
     let mut cur = Cursor::new(out);
-    let use_flush = kepler_membar_before_semaphore(&mut cur, flags, host_a16f);
+    let use_flush = kepler_membar_before_semaphore(&mut cur, &mut local_flags, host_a16f);
     cur.push_ce3(
         A0B5_SET_SEMAPHORE_A,
         (gpu_va >> 32) as u32,
@@ -697,7 +749,7 @@ pub fn semaphore_timestamp(
         0
     };
     cur.push_ce1(CE_LAUNCH_DMA, flush_value | LAUNCH_SEM_RELEASE_FOUR_WORD);
-    cur.finish(0)
+    commit_flags(cur.finish(0), flags, local_flags)
 }
 
 /// `uvm_kepler_ce.c:185-212`. Argument order `dst, src` matches the C prototype.
@@ -725,9 +777,10 @@ pub fn memcopy(
     src: KeplerCeAddress,
     size: u64,
 ) -> Result<(usize, u32), KeplerCePushError> {
+    let mut local_flags = *flags;
     let mut cur = Cursor::new(out);
-    memcopy_core(&mut cur, flags, host_a16f, dst, src, size)?;
-    cur.finish(0)
+    memcopy_core(&mut cur, &mut local_flags, host_a16f, dst, src, size)?;
+    commit_flags(cur.finish(0), flags, local_flags)
 }
 
 /// `uvm_kepler_ce.c:265-269`.
@@ -758,14 +811,19 @@ pub fn memset_1(
     value: u8,
     size: u64,
 ) -> Result<(usize, u32), KeplerCePushError> {
+    if !dst.is_virtual {
+        ce_aperture(dst.aperture)?;
+    }
+    validate_chunk_addrs(dst.address, size, 1)?;
+    let mut local_flags = *flags;
     let mut cur = Cursor::new(out);
     cur.push_ce2(
         A0B5_SET_REMAP_CONST_B,
         u32::from(value),
         REMAP_DST_X_CONST_B | REMAP_SIZE_ONE | REMAP_NUM_DST_ONE,
     );
-    memset_common_core(&mut cur, flags, host_a16f, dst, size, 1)?;
-    cur.finish(0)
+    memset_common_core(&mut cur, &mut local_flags, host_a16f, dst, size, 1)?;
+    commit_flags(cur.finish(0), flags, local_flags)
 }
 
 /// `uvm_kepler_ce.c:336-349` (`size` in bytes; C asserts `size % 4 == 0`).
@@ -780,14 +838,19 @@ pub fn memset_4(
     if !size.is_multiple_of(4) {
         return Err(KeplerCePushError::InvalidArgument);
     }
+    if !dst.is_virtual {
+        ce_aperture(dst.aperture)?;
+    }
+    validate_chunk_addrs(dst.address, size / 4, 4)?;
+    let mut local_flags = *flags;
     let mut cur = Cursor::new(out);
     cur.push_ce2(
         A0B5_SET_REMAP_CONST_B,
         value,
         REMAP_DST_X_CONST_B | REMAP_SIZE_FOUR | REMAP_NUM_DST_ONE,
     );
-    memset_common_core(&mut cur, flags, host_a16f, dst, size / 4, 4)?;
-    cur.finish(0)
+    memset_common_core(&mut cur, &mut local_flags, host_a16f, dst, size / 4, 4)?;
+    commit_flags(cur.finish(0), flags, local_flags)
 }
 
 /// `uvm_kepler_ce.c:351-366` (`size` in bytes; C asserts `size % 8 == 0`).
@@ -802,6 +865,11 @@ pub fn memset_8(
     if !size.is_multiple_of(8) {
         return Err(KeplerCePushError::InvalidArgument);
     }
+    if !dst.is_virtual {
+        ce_aperture(dst.aperture)?;
+    }
+    validate_chunk_addrs(dst.address, size / 8, 8)?;
+    let mut local_flags = *flags;
     let mut cur = Cursor::new(out);
     cur.push_ce3(
         CE_SET_REMAP_CONST_A,
@@ -809,8 +877,8 @@ pub fn memset_8(
         (value >> 32) as u32,
         REMAP_DST_X_CONST_A | REMAP_DST_Y_CONST_B | REMAP_SIZE_FOUR | REMAP_NUM_DST_TWO,
     );
-    memset_common_core(&mut cur, flags, host_a16f, dst, size / 8, 8)?;
-    cur.finish(0)
+    memset_common_core(&mut cur, &mut local_flags, host_a16f, dst, size / 8, 8)?;
+    commit_flags(cur.finish(0), flags, local_flags)
 }
 
 /// `uvm_kepler_ce.c:368-371`.
@@ -959,6 +1027,18 @@ mod tests {
                     };
                     assert!(v.asserted, "expected C assert on error case {}", v.label);
                     assert_eq!(res, Err(want_err), "error mismatch {}", v.label);
+                    assert_eq!(
+                        flags, v.flags_in,
+                        "flags changed on argument error {}",
+                        v.label
+                    );
+                    for word in &buf {
+                        assert_eq!(
+                            *word, 0xA5A5_A5A5,
+                            "partial output written on argument error {}",
+                            v.label
+                        );
+                    }
                 }
                 3 => {
                     assert_eq!(
@@ -972,10 +1052,14 @@ mod tests {
                         "C does not assert on Rust slice capacity {}",
                         v.label
                     );
-                    // Same inputs with ample capacity reproduce C words & return value.
-                    let mut flags_full = v.flags_in;
+                    assert_eq!(
+                        flags, v.flags_in,
+                        "flags consumed on Capacity error {}",
+                        v.label
+                    );
+                    // Retry with the caller's (still unchanged) flags and ample capacity.
                     let mut full_buf: Vec<u32> = vec![0u32; 4096];
-                    let full_res = run_vector(v, &mut full_buf, &mut flags_full);
+                    let full_res = run_vector(v, &mut full_buf, &mut flags);
                     assert_eq!(
                         full_res,
                         Ok((v.words.len(), v.ret_u32)),
@@ -988,7 +1072,7 @@ mod tests {
                         "full-buffer words mismatch {}",
                         v.label
                     );
-                    assert_eq!(flags_full, v.flags_out);
+                    assert_eq!(flags, v.flags_out);
                 }
                 other => panic!("bad err_kind {other}"),
             }
@@ -1206,10 +1290,110 @@ mod tests {
             semaphore_reduction_inc(&mut buf, &mut flags, false, false, 0x1000, 1),
             Err(KeplerCePushError::Unsupported)
         );
+        // Physical invalid aperture on memset_1/4/8 must fail before remap words.
+        assert_eq!(
+            memset_1(
+                &mut buf,
+                &mut flags,
+                false,
+                KeplerCeAddress::physical_address(2, 0x1000),
+                0x44,
+                7
+            ),
+            Err(KeplerCePushError::InvalidArgument)
+        );
+        assert_eq!(
+            memset_4(
+                &mut buf,
+                &mut flags,
+                false,
+                KeplerCeAddress::physical_address(11, 0x1000),
+                0x44,
+                8
+            ),
+            Err(KeplerCePushError::InvalidArgument)
+        );
+        assert_eq!(
+            memset_8(
+                &mut buf,
+                &mut flags,
+                false,
+                KeplerCeAddress::physical_address(0, 0x1000),
+                0x44,
+                16
+            ),
+            Err(KeplerCePushError::InvalidArgument)
+        );
+        // Mid-chunk hi32 crossing (2nd chunk > 0xff) also fails before any write/flag.
+        let mut flags_copy = 7u32;
+        assert_eq!(
+            memcopy(
+                &mut buf,
+                &mut flags_copy,
+                false,
+                KeplerCeAddress::virtual_address(0xFF_00000001),
+                KeplerCeAddress::virtual_address(0x1000),
+                0x1_0000_0001,
+            ),
+            Err(KeplerCePushError::InvalidArgument)
+        );
+        assert_eq!(
+            memcopy(
+                &mut buf,
+                &mut flags_copy,
+                false,
+                KeplerCeAddress::physical_address(0, 0x2000),
+                KeplerCeAddress::physical_address(0x100, 0x1000),
+                0x2000,
+            ),
+            Err(KeplerCePushError::InvalidArgument)
+        );
+        assert_eq!(flags_copy, 7);
         for word in &buf {
             assert_eq!(*word, sentinel);
         }
         assert_eq!(flags, 7);
+
+        // Capacity failures leave flags unchanged so a retry emits identical words.
+        let mut retry_flags = 1u32; // pipelined flag set
+        assert_eq!(
+            memcopy_v_to_v(
+                &mut buf[..8],
+                &mut retry_flags,
+                false,
+                0x1_2000,
+                0x2_3000,
+                0x1000,
+            ),
+            Err(KeplerCePushError::Capacity)
+        );
+        assert_eq!(retry_flags, 1);
+        let mut direct_flags = 1u32;
+        let mut direct_out = [0u32; 32];
+        let mut retry_out = [0u32; 32];
+        let direct = memcopy_v_to_v(
+            &mut direct_out,
+            &mut direct_flags,
+            false,
+            0x1_2000,
+            0x2_3000,
+            0x1000,
+        );
+        let retry = memcopy_v_to_v(
+            &mut retry_out,
+            &mut retry_flags,
+            false,
+            0x1_2000,
+            0x2_3000,
+            0x1000,
+        );
+        let (direct_len, direct_ret) = direct.expect("direct call succeeds");
+        let (retry_len, retry_ret) = retry.expect("retry call succeeds after Capacity");
+        assert_eq!((retry_len, retry_ret), (direct_len, direct_ret));
+        assert_eq!(retry_flags, direct_flags);
+        for i in 0..direct_len {
+            assert_eq!(retry_out[i], direct_out[i]);
+        }
 
         // Capacity failures never write past the caller slice and never panic.
         let mut tiny = [sentinel; 2];

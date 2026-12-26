@@ -830,6 +830,50 @@ def gcc_env_clean() -> dict[str, str]:
     return env
 
 
+def parse_makefile_prereqs(mm_text: str) -> list[str]:
+    """Decode Makefile dependency list after the first unescaped ':'.
+
+    Joins backslash-newline continuations, splits on unescaped whitespace, and
+    unescapes backslash-escaped characters (e.g. `with\\ space/a.h` -> one token
+    `with space/a.h`), so `--uvm-dir` paths containing spaces stay whole.
+    """
+    text = mm_text.replace("\\\r\n", " ").replace("\\\n", " ")
+    colon_idx = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == ":":
+            colon_idx = i
+            break
+        i += 1
+    if colon_idx is None:
+        return []
+
+    prereq_part = text[colon_idx + 1:]
+    tokens: list[str] = []
+    cur: list[str] = []
+    i = 0
+    while i < len(prereq_part):
+        ch = prereq_part[i]
+        if ch == "\\" and i + 1 < len(prereq_part):
+            cur.append(prereq_part[i + 1])
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
 def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[list[dict], dict[str, tuple[int, int]]]:
     gcc = "/usr/bin/gcc" if Path("/usr/bin/gcc").exists() else shutil.which("gcc")
     if not gcc:
@@ -897,10 +941,7 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[list[dict], dict[str
                 sys_roots.append(Path(line.strip()).resolve())
         kernel_root = (uvm_dir.parent).resolve()
         pinned_paths = {(kernel_root / rel).resolve() for rel, _ in PINNED_FILES}
-        dep_text = mm.replace("\\\n", " ")
-        for token in dep_text.split():
-            if token.endswith(":"):
-                continue
+        for token in parse_makefile_prereqs(mm):
             p = Path(token)
             if not p.is_absolute():
                 p = (Path.cwd() / p)
@@ -994,11 +1035,15 @@ def render_rust(cases: list[dict], results: list[dict], ranges: dict[str, tuple[
         "//",
         "// err_kind: 0 = Ok((word_count, ret_u32)) matching words & flags_out;",
         "//           1 = Err(InvalidArgument), 2 = Err(Unsupported) (both have C",
-        "//               asserted == true; Rust rejects preflight so flags_out in",
-        "//               the vector is C's post-call flags, not Rust's unchanged",
-        "//               flags);",
-        "//           3 = Err(Capacity) with &mut out[..out_cap] (C asserted == false,",
-        "//               and Rust with a full buffer reproduces words & ret_u32).",
+        "//               asserted == true; Rust preflights all argument errors,",
+        "//               including every chunk address, before writing words or",
+        "//               committing flags, so Rust out and flags are untouched and",
+        "//               the vector's words/flags_out are C's recorded post-call",
+        "//               state for reference only);",
+        "//           3 = Err(Capacity) with &mut out[..out_cap] (C asserted == false;",
+        "//               Rust leaves caller flags unchanged on Capacity, and",
+        "//               retrying with the same flags and a full buffer reproduces",
+        "//               words, ret_u32 and flags_out).",
         "// dst_addr/src_addr/... field mapping per fn_id is documented in",
         "// tools/generate_kepler_ce_push_oracle.py and kepler_ce.rs tests.",
         "",

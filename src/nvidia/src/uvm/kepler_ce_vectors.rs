@@ -46,11 +46,15 @@
 //
 // err_kind: 0 = Ok((word_count, ret_u32)) matching words & flags_out;
 //           1 = Err(InvalidArgument), 2 = Err(Unsupported) (both have C
-//               asserted == true; Rust rejects preflight so flags_out in
-//               the vector is C's post-call flags, not Rust's unchanged
-//               flags);
-//           3 = Err(Capacity) with &mut out[..out_cap] (C asserted == false,
-//               and Rust with a full buffer reproduces words & ret_u32).
+//               asserted == true; Rust preflights all argument errors,
+//               including every chunk address, before writing words or
+//               committing flags, so Rust out and flags are untouched and
+//               the vector's words/flags_out are C's recorded post-call
+//               state for reference only);
+//           3 = Err(Capacity) with &mut out[..out_cap] (C asserted == false;
+//               Rust leaves caller flags unchanged on Capacity, and
+//               retrying with the same flags and a full buffer reproduces
+//               words, ret_u32 and flags_out).
 // dst_addr/src_addr/... field mapping per fn_id is documented in
 // tools/generate_kepler_ce_push_oracle.py and kepler_ce.rs tests.
 
