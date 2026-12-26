@@ -66,6 +66,14 @@
 //! belong to the backend adapters; the tests reuse `kepler_hal_slot_map` to
 //! verify the GK104/GK106/GK107 gate.
 //!
+//! Resource-ownership contract: `fifo_channel_destroy_mem_gk104` follows the
+//! 470 traversal filter (`object_dynamic_active` or `object_flag_ab3`) at call
+//! time, so a backend that later reports an allocated object ineligible leaves
+//! its slots untouched. An adapter that owns memory or mappings must keep the
+//! allocation-time device eligibility stable through cleanup, or explicitly
+//! retain and reconcile handles of objects skipped by that filter before
+//! discarding or reusing the state.
+//!
 //! Direct callees (all checked with `st_value`/size before reading):
 //! - Generic log / trace / assert helpers, modeled as backend calls:
 //!   `_nv023631rm` (`0x2f400`, 237 B, trace-nesting enter; the tag string is an
@@ -76,6 +84,7 @@
 //! - Class / object registry helpers, modeled by narrow queries:
 //!   `_nv023556rm` (`0x26e10`, 109 B, class capability mask),
 //!   `_nv023587rm` (`0x27d80`, 170 B, class owner/parent lookup),
+//!   whose `+0xcf4` field is a GPU bit index (rotation count, not a mask),
 //!   `_nv023551rm` (`0x2e690`, 7 B -> `_nv023552rm`, logging predicate),
 //!   `_nv023586rm` (`0x27830`, 147 B; its bit scan is reproduced in
 //!   `next_class_object`, its class-object table lookup is
@@ -389,8 +398,13 @@ pub trait KeplerChannelLifecycleBackend {
     fn class_capability(&mut self, class_index: u32) -> u32;
     /// `_nv023587rm(device)` class owner/parent object.
     fn class_owner(&mut self, device: &KeplerDeviceState) -> KeplerObjRef;
-    /// `[owner+0xcf4]` capability bits of the object returned by `_nv023587rm`.
-    fn object_capability(&mut self, obj: KeplerObjRef) -> u32;
+    /// `[owner+0xcf4]` GPU bit index of the object returned by `_nv023587rm`.
+    ///
+    /// This is the 470 bit position used as the rotation count
+    /// (`rol r32, cl` / `shl 1, cl`), as also recorded in
+    /// `src/nvidia/src/mmu/kepler_bus_aperture.rs` (`gpu_bit_cf4`), not a
+    /// capability mask.
+    fn object_bit_index(&mut self, obj: KeplerObjRef) -> u32;
     /// `_nv023551rm(device)` logging predicate.
     fn device_log_predicate(&mut self, device: &KeplerDeviceState) -> bool;
     /// `_nv023604rm(device)` popcount of `_nv023556rm(device+0xd04)`.
@@ -399,9 +413,14 @@ pub trait KeplerChannelLifecycleBackend {
     fn object_for_class_bit(&mut self, bit: u32) -> Option<KeplerObjRef>;
     /// `_nv023605rm(obj)` -> `[obj+0xd08]`.
     fn object_index(&mut self, obj: KeplerObjRef) -> u32;
-    /// `[[obj+0xa0]+0x120]()` predicate.
+    /// `[[obj+0xa0]+0x120]()` predicate: object eligibility for traversal.
+    ///
+    /// Destroy cleanup consults this together with `object_flag_ab3` at call
+    /// time; see `fifo_channel_destroy_mem_gk104` for the resource-ownership
+    /// consequence.
     fn object_dynamic_active(&mut self, obj: KeplerObjRef) -> bool;
-    /// `[obj+0xab3]` byte flag.
+    /// `[obj+0xab3]` byte flag: fallback eligibility when
+    /// `object_dynamic_active` is false.
     fn object_flag_ab3(&mut self, obj: KeplerObjRef) -> bool;
     /// `[obj+0x2d8f]` byte flag.
     fn object_flag_2d8f(&mut self, obj: KeplerObjRef) -> bool;
@@ -652,8 +671,8 @@ pub fn fifo_channel_alloc_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     let (mask, loop_mode, mut obj) = if device.class_index != 0x20 {
         let class_cap = backend.class_capability(device.class_index);
         let owner = backend.class_owner(device);
-        let owner_cap = backend.object_capability(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_cap)) & class_cap;
+        let owner_bit_index = backend.object_bit_index(owner);
+        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
         if backend.device_log_predicate(device) {
             backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoChannelDestroyMem);
             let obj = backend.class_owner(device);
@@ -827,6 +846,14 @@ fn finish_alloc_error<B: KeplerChannelLifecycleBackend + ?Sized>(
 /// Releases the per-device channel memory mapping and engine-context handles
 /// in the 470 order. The 470 body has no return value; a null channel argument
 /// logs `0xc060000`, asserts, and returns.
+///
+/// Cleanup eligibility: an object is serviced only when the call-time class
+/// mask is zero or (`object_dynamic_active` or `object_flag_ab3`) is true.
+/// Handles belonging to an object that the backend reports ineligible are
+/// skipped, and repeating destroy under the same view does not recover them.
+/// A resource-owning adapter must preserve the allocation-time device
+/// eligibility for cleanup, or explicitly retain and reconcile the skipped
+/// handles before discarding or reusing the state.
 pub fn fifo_channel_destroy_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     backend: &mut B,
     device: &KeplerDeviceState,
@@ -847,8 +874,8 @@ pub fn fifo_channel_destroy_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>
     } else {
         let class_cap = backend.class_capability(device.class_index);
         let owner = backend.class_owner(device);
-        let owner_cap = backend.object_capability(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_cap)) & class_cap;
+        let owner_bit_index = backend.object_bit_index(owner);
+        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
         if backend.device_log_predicate(device) {
             backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoReleaseChannel);
             let obj = backend.class_owner(device);
@@ -953,8 +980,8 @@ pub fn fifo_release_channel_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     } else {
         let class_cap = backend.class_capability(device.class_index);
         let owner = backend.class_owner(device);
-        let owner_cap = backend.object_capability(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_cap)) & class_cap;
+        let owner_bit_index = backend.object_bit_index(owner);
+        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
         let loop_mode = u8::from(backend.device_log_predicate(device));
         backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoCommitEngineContext);
         let obj = backend.class_owner(device);
@@ -1032,8 +1059,8 @@ pub fn fifo_channel_hw_state_alloc_gk104<B: KeplerChannelLifecycleBackend + ?Siz
     } else {
         let class_cap = backend.class_capability(device.class_index);
         let owner = backend.class_owner(device);
-        let owner_cap = backend.object_capability(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_cap)) & class_cap;
+        let owner_bit_index = backend.object_bit_index(owner);
+        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
         if backend.device_log_predicate(device) {
             backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoChannelAllocMem);
             let obj = backend.class_owner(device);
@@ -1094,8 +1121,8 @@ pub fn fifo_set_channel_in_use_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     } else {
         let class_cap = backend.class_capability(device.class_index);
         let owner = backend.class_owner(device);
-        let owner_cap = backend.object_capability(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_cap)) & class_cap;
+        let owner_bit_index = backend.object_bit_index(owner);
+        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
         if backend.device_log_predicate(device) {
             backend.trace_marker(device, 1, 0, 1, KeplerTraceTag::Space);
             let obj = backend.class_owner(device);
@@ -1162,8 +1189,8 @@ pub fn fifo_unpark_channel_from_engine_gk104<B: KeplerChannelLifecycleBackend + 
     } else {
         let class_cap = backend.class_capability(device.class_index);
         let owner = backend.class_owner(device);
-        let owner_cap = backend.object_capability(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_cap)) & class_cap;
+        let owner_bit_index = backend.object_bit_index(owner);
+        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
         if backend.device_log_predicate(device) {
             backend.trace_marker(device, 1, 0, 1, KeplerTraceTag::RecognizedAccessType);
             let obj = backend.class_owner(device);
@@ -1373,7 +1400,7 @@ mod tests {
         calls: Vec<Call>,
         class_cap: u32,
         owner: KeplerObjRef,
-        owner_cap: u32,
+        owner_bit_index: u32,
         predicate: bool,
         popcount: u32,
         objects: Vec<(u32, KeplerObjRef)>,
@@ -1423,7 +1450,7 @@ mod tests {
                 calls: Vec::new(),
                 class_cap: 0,
                 owner: KeplerObjRef(0x12),
-                owner_cap: 0,
+                owner_bit_index: 0,
                 predicate: false,
                 popcount: 1,
                 objects: Vec::new(),
@@ -1562,9 +1589,9 @@ mod tests {
             self.owner
         }
 
-        fn object_capability(&mut self, obj: KeplerObjRef) -> u32 {
+        fn object_bit_index(&mut self, obj: KeplerObjRef) -> u32 {
             self.push(Call::ObjCap(obj));
-            self.owner_cap
+            self.owner_bit_index
         }
 
         fn device_log_predicate(&mut self, _device: &KeplerDeviceState) -> bool {
@@ -1945,7 +1972,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 4;
+        rec.owner_bit_index = 4;
         rec.predicate = true;
         rec.popcount = 1;
         rec.one_b8 = 0x1b8;
@@ -2135,7 +2162,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 0; // mask = 0x10 (bit 4)
+        rec.owner_bit_index = 0; // mask = 0x10 (bit 4)
         rec.predicate = true;
         rec.objects = vec![(4, KeplerObjRef(0x13))];
         rec.dynamic = vec![(KeplerObjRef(0x12), false), (KeplerObjRef(0x13), true)];
@@ -2229,7 +2256,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 4;
+        rec.owner_bit_index = 4;
         rec.predicate = loop_mode;
         rec.indices = vec![(KeplerObjRef(0x12), 0)];
         rec.flag_ab3 = vec![(KeplerObjRef(0x12), true)];
@@ -2424,7 +2451,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 4;
+        rec.owner_bit_index = 4;
         rec.predicate = true;
         rec.s930 = 0x111;
         rec.list_values = vec![(0, 0x5555)];
@@ -2454,7 +2481,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 4;
+        rec.owner_bit_index = 4;
         rec.predicate = true;
         rec.indices = vec![(KeplerObjRef(0x12), 0)];
         fifo_channel_destroy_mem_gk104(&mut rec, &dev, Some(&mut channel));
@@ -2523,7 +2550,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 0;
+        rec.owner_bit_index = 0;
         rec.predicate = true;
         rec.dynamic = vec![(KeplerObjRef(0x12), false)];
         rec.flag_ab3 = vec![(KeplerObjRef(0x12), false)];
@@ -2634,7 +2661,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 4;
+        rec.owner_bit_index = 4;
         rec.predicate = false;
         rec.indices = vec![(device_ref(), 0)];
         let status = fifo_release_channel_gk104(&mut rec, &dev, &ctl, &mut channel);
@@ -2660,7 +2687,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 4;
+        rec.owner_bit_index = 4;
         rec.predicate = true;
         rec.indices = vec![(KeplerObjRef(0x12), 0)];
         rec.s988_status = NvStatus::OK;
@@ -2707,7 +2734,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 4;
+        rec.owner_bit_index = 4;
         rec.predicate = true;
         rec.indices = vec![(KeplerObjRef(0x12), 1)];
         assert_eq!(
@@ -2772,7 +2799,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 0; // mask 0x10, bit 4
+        rec.owner_bit_index = 0; // mask 0x10, bit 4
         rec.predicate = true;
         rec.objects = vec![(4, KeplerObjRef(0x13))];
         rec.dynamic = vec![(KeplerObjRef(0x12), false), (KeplerObjRef(0x13), true)];
@@ -2816,7 +2843,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 0; // mask 0x10 -> bit 4
+        rec.owner_bit_index = 0; // mask 0x10 -> bit 4
         rec.predicate = true;
         rec.objects = vec![(4, KeplerObjRef(0x13))];
         rec.dynamic = vec![(KeplerObjRef(0x12), false), (KeplerObjRef(0x13), true)];
@@ -2845,7 +2872,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 4;
+        rec.owner_bit_index = 4;
         rec.predicate = true;
         rec.in_use_status = NvStatus(0x1f);
         let status = fifo_set_channel_in_use_gk104(&mut rec, &dev, 0, 1, 3, 4);
@@ -2980,7 +3007,7 @@ mod tests {
         let mut rec = Recorder::new();
         rec.class_cap = 0x10;
         rec.owner = KeplerObjRef(0x12);
-        rec.owner_cap = 0; // mask 0x10, bit 4
+        rec.owner_bit_index = 0; // mask 0x10, bit 4
         rec.predicate = true;
         rec.objects = vec![(4, KeplerObjRef(0x13))];
         rec.dynamic = vec![(KeplerObjRef(0x12), false), (KeplerObjRef(0x13), true)];
