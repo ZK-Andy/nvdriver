@@ -531,6 +531,16 @@ enum MapPass1End {
 /// outer `Err` is reserved for provider failures (none on this non-MMIO path). `arg5_out` models the pointed-to `u64` at `arg5` (`r8`).
 /// `io` is accepted for a uniform harness: 470 `_nv013959rm` issues no direct
 /// `_nv035988rm`/`_nv035993rm` MMIO calls in its own body.
+///
+/// # Non-atomic failure and caller reconciliation
+///
+/// Pass-1 failure rollback is stock's non-atomic sequence and preserves stock's
+/// raw accumulator OR (`ebx_acc |= [cur_dev + 0xcf4]` at `0xd6003`) tested by `bt`
+/// in pass 2. A peer whose `+0xcf4` is `0` can therefore map successfully in pass 1
+/// yet receive no pass-2 slot-`0x2a8` unmap when a later peer fails; unmap errors
+/// during rollback are logged and ignored. Stateful offline callers must
+/// reconcile/unmap affected devices or discard adapter state before retrying or
+/// reusing the aperture (pinned by `map_stock_raw_or_cf4_zero_parity`).
 pub fn bus_map_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
     _io: &mut B,
     hal: &mut H,
@@ -824,9 +834,15 @@ pub fn bus_unmap_fb_aperture_gk104<B: RegisterIo, H: BusApertureHal>(
     Ok(NvStatus(NV_OK))
 }
 
+/// Dedicated offline diagnostic code logged when the post-write-error slot `0x478`
+/// selector restore attempt itself fails (`0x06a1_4780` is not a 470 log site).
+const OFFLINE_RESTORE_FAIL_CODE: u32 = 0x06a1_4780;
+
 /// Offline `RegisterIo` adapter write helper: on a provider write error, attempt
 /// to restore the saved window selector via the closing slot `0x478` (`first_480`)
-/// while preserving the original transport `Err(NvStatus)` for the caller.
+/// while preserving the original transport `Err(NvStatus)` for the caller. A
+/// nonzero restore status is logged (`OFFLINE_RESTORE_FAIL_CODE` plus
+/// `_nv031509rm` trace); restoration is best-effort, not guaranteed.
 /// 470's `_nv035993rm` path is void and never takes this offline provider branch.
 fn inst_write_restore_window<B: RegisterIo, H: BusApertureHal>(
     io: &mut B,
@@ -840,7 +856,16 @@ fn inst_write_restore_window<B: RegisterIo, H: BusApertureHal>(
     match io.write32(reg, val) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = hal.inst_slot_478(arg1, tbl, first_480);
+            let restore_st = hal.inst_slot_478(arg1, tbl, first_480);
+            if restore_st != NV_OK {
+                hal.log_nv032177rm(
+                    MODULE_LOG_TAG,
+                    OFFLINE_RESTORE_FAIL_CODE,
+                    restore_st as u64,
+                    u64::from(e.0),
+                );
+                hal.trace_nv031509rm(restore_st);
+            }
             Err(e)
         }
     }
@@ -870,8 +895,10 @@ pub struct InitInstBlkArgs {
 /// MMIO divergence boundary (offline adapter): 470's `_nv035993rm` fans writes
 /// out to GPUs in the group and discards write status. Here each write goes to
 /// `RegisterIo::write32` in the exact 470 register/value order and a transport
-/// outer provider `Err` after `inst_write_restore_window` restores the saved
-/// selector via slot `0x478` (already issued data writes are not undone). Inner
+/// outer provider `Err` after `inst_write_restore_window` attempts a best-effort
+/// selector restore via slot `0x478` (already issued data writes are not undone;
+/// a failed restore is logged with `OFFLINE_RESTORE_FAIL_CODE` = `0x06a1_4780`
+/// and callers must then reconcile or reset the selector adapter). Inner
 /// `Ok(NvStatus)` always carries 470/executed statuses.
 pub fn bus_init_instblk_gk104<B: RegisterIo, H: BusApertureHal>(
     io: &mut B,
@@ -1320,6 +1347,17 @@ fn nv029563rm_kind<H: BusApertureHal>(hal: &mut H, md: ObjHandle, kind_68: u32) 
 /// assembled by `_nv014113rm` itself are computed here bit-for-bit and passed to
 /// `nv031163rm`. The external per-page walker callback `_nv008824rm`/`_nv008825rm`
 /// is not inlined into this offline package (see header `[O]`/unknowns).
+///
+/// # Attachment disposition on immediate errors
+///
+/// On the `obj == NULL` (`0x1f`) and slot-`0x338` failure returns, stock
+/// `_nv014113rm` returns after a successful tree attach without reaching the
+/// common `d5a05` detach, so the tree remains attached to its `ctx_a0` slot.
+/// Preserving 470's modeled order, this method does not clear it on those exits.
+/// Callers supplying a stateful offline `BusApertureRmHal` adapter own recovery
+/// before reusing that tree: either call `hal.nv031175rm(tree, 0)` explicitly or
+/// discard/reset the adapter's tree state. (On a first-attach failure the attach
+/// itself failed and no attachment was established.)
 #[allow(clippy::too_many_arguments)]
 pub fn bus_update_rm_aperture_gk104<B: RegisterIo, H: BusApertureRmHal>(
     _io: &mut B,
@@ -5001,8 +5039,12 @@ mod tests {
         );
         assert!(io2.log.is_empty());
         assert_eq!(
-            hal2.calls.last(),
-            Some(&ev(Op::I478, &[100, 0x170, 0x1111]))
+            hal2.calls[hal2.calls.len() - 3..],
+            [
+                ev(Op::I478, &[100, 0x170, 0x1111]),
+                ev(Op::Log, &[0x0e4d_eadc, 0x06a1_4780, 0x99, 0xffff]),
+                ev(Op::Tr509, &[0x99]),
+            ]
         );
 
         let mut io3 = MockIo::new();
@@ -5027,6 +5069,10 @@ mod tests {
             hal3.calls.last(),
             Some(&ev(Op::I478, &[100, 0x170, 0x1111]))
         );
+        assert!(!hal3
+            .calls
+            .iter()
+            .any(|c| c.op == Op::Log && c.args[1] == 0x06a1_4780));
     }
 
     #[test]
