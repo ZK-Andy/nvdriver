@@ -77,6 +77,12 @@
 //! for teardown or reconcile the live handles itself (an error is not a
 //! rollback, and retrying allocation is not a recovery guarantee).
 //!
+//! One 470 sibling divergence is preserved and documented at
+//! `fifo_release_channel_gk104`: `_nv020715rm` logs marker `(1, 1, 1)`,
+//! always starts at the class owner and calls `_nv023635rm(dev, 0)`
+//! regardless of `_nv023551rm`; the predicate only gates the trailing
+//! `_nv023635rm(dev, 1)`, and its mask walk always advances.
+//!
 //! Direct callees (all checked with `st_value`/size before reading):
 //! - Generic log / trace / assert helpers, modeled as backend calls:
 //!   `_nv023631rm` (`0x2f400`, 237 B, trace-nesting enter; the tag string is an
@@ -415,6 +421,10 @@ pub trait KeplerChannelLifecycleBackend {
     /// Class-object table lookup inside `_nv023586rm` for a set bit index.
     fn object_for_class_bit(&mut self, bit: u32) -> Option<KeplerObjRef>;
     /// `_nv023605rm(obj)` -> `[obj+0xd08]`.
+    ///
+    /// The returned index directly indexes 32-slot state arrays in the six
+    /// bodies (470 has no bounds check); adapters must return a value
+    /// `< KEPLER_MAX_DEVICES`.
     fn object_index(&mut self, obj: KeplerObjRef) -> u32;
     /// `[[obj+0xa0]+0x120]()` predicate: object eligibility for traversal.
     ///
@@ -605,6 +615,93 @@ fn channel_508(channel: Option<&KeplerChannelState>) -> u32 {
     }
 }
 
+/// Shared class-mask calculation of the six bodies (`_nv023556rm`,
+/// `_nv023587rm`, `[owner+0xcf4]` GPU bit index and `rol 0xfffffffe, cl`).
+fn class_walk_mask<B: KeplerChannelLifecycleBackend + ?Sized>(
+    backend: &mut B,
+    device: &KeplerDeviceState,
+) -> (u32, u32) {
+    let class_cap = backend.class_capability(device.class_index);
+    let owner = backend.class_owner(device);
+    let owner_bit_index = backend.object_bit_index(owner);
+    let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
+    (class_cap, mask)
+}
+
+/// Shared class-walk setup of the five siblings (`alloc`, `destroy`,
+/// `hw-state alloc`, `set in use`, `unpark`): sentinel class `0x20` logs
+/// marker `(0, marker_b, 1)` on `device.object`; otherwise predicate true
+/// logs `(1, marker_b, 1)`, starts at the class owner and releases trace
+/// `(0)`, while predicate false logs `(0, marker_b, 1)` on `device.object`.
+struct ClassWalkSetup {
+    mask: u32,
+    loop_mode: u8,
+    obj: KeplerObjRef,
+}
+
+fn setup_class_walk<B: KeplerChannelLifecycleBackend + ?Sized>(
+    backend: &mut B,
+    device: &KeplerDeviceState,
+    tag: KeplerTraceTag,
+    marker_b: u8,
+) -> ClassWalkSetup {
+    if device.class_index == 0x20 {
+        backend.trace_marker(device, 0, marker_b, 1, tag);
+        ClassWalkSetup {
+            mask: 0,
+            loop_mode: 0,
+            obj: device.object,
+        }
+    } else {
+        let (_, mask) = class_walk_mask(backend, device);
+        if backend.device_log_predicate(device) {
+            backend.trace_marker(device, 1, marker_b, 1, tag);
+            let obj = backend.class_owner(device);
+            backend.trace_release(device, 0);
+            ClassWalkSetup {
+                mask,
+                loop_mode: 1,
+                obj,
+            }
+        } else {
+            backend.trace_marker(device, 0, marker_b, 1, tag);
+            ClassWalkSetup {
+                mask,
+                loop_mode: 0,
+                obj: device.object,
+            }
+        }
+    }
+}
+
+/// Eligibility filter shared by all six walks: zero mask processes
+/// unconditionally, otherwise `object_dynamic_active` or `object_flag_ab3`.
+fn object_is_eligible<B: KeplerChannelLifecycleBackend + ?Sized>(
+    backend: &mut B,
+    mask: u32,
+    obj: KeplerObjRef,
+) -> bool {
+    if mask == 0 {
+        true
+    } else {
+        backend.object_dynamic_active(obj) || backend.object_flag_ab3(obj)
+    }
+}
+
+/// Shared destroy sequence for one mapped handle slot (`_nv029562rm` unmap,
+/// `_nv029558rm` release, then clear the slot).
+fn release_mapped_handle<B: KeplerChannelLifecycleBackend + ?Sized>(
+    backend: &mut B,
+    handle: &mut u64,
+) {
+    if *handle != 0 {
+        let value = *handle;
+        backend.channel_mem_unmap(value);
+        backend.channel_mem_release(value);
+        *handle = 0;
+    }
+}
+
 /// `fifoChannelAllocMem_GK104` (`_nv020206rm`, slot `0x538`).
 ///
 /// Allocates/maps the per-device channel instance memory and configures it
@@ -648,6 +745,10 @@ pub fn fifo_channel_alloc_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
         return NvStatus::INVALID_ARGUMENT;
     }
 
+    // 470 stores this first slot-0x930 dword at `[rbp+0x44]` (`3cbc5e`) and
+    // never reads it again in this body; the later slot-0x930 call writes
+    // `[rbp+0x4c]`. The output is dead in 470, but the call and out pointer
+    // are preserved.
     let mut out44: u32 = 0;
     backend.hal_slot_0x930(control.reference, &mut out44, 0);
 
@@ -681,32 +782,15 @@ pub fn fifo_channel_alloc_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
         }
     }
 
-    let (mask, loop_mode, mut obj) = if device.class_index != 0x20 {
-        let class_cap = backend.class_capability(device.class_index);
-        let owner = backend.class_owner(device);
-        let owner_bit_index = backend.object_bit_index(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
-        if backend.device_log_predicate(device) {
-            backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoChannelDestroyMem);
-            let obj = backend.class_owner(device);
-            backend.trace_release(device, 0);
-            (mask, 1u8, obj)
-        } else {
-            backend.trace_marker(device, 0, 1, 1, KeplerTraceTag::FifoChannelDestroyMem);
-            (mask, 0u8, device.object)
-        }
-    } else {
-        backend.trace_marker(device, 0, 1, 1, KeplerTraceTag::FifoChannelDestroyMem);
-        (0u32, 0u8, device.object)
-    };
+    let ClassWalkSetup {
+        mask,
+        loop_mode,
+        mut obj,
+    } = setup_class_walk(backend, device, KeplerTraceTag::FifoChannelDestroyMem, 1);
     let mut iter_cursor: u32 = 0;
 
     loop {
-        let mut proceed = true;
-        if mask != 0 && !backend.object_dynamic_active(obj) && !backend.object_flag_ab3(obj) {
-            proceed = false;
-        }
-        if proceed {
+        if object_is_eligible(backend, mask, obj) {
             let object_control = backend.object_control(obj);
             let aux_control = backend.object_aux_control(obj);
             let dev_index = backend.object_index(obj) as usize;
@@ -881,56 +965,24 @@ pub fn fifo_channel_destroy_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>
         }
     };
 
-    let (mask, loop_mode, mut obj) = if device.class_index == 0x20 {
-        backend.trace_marker(device, 0, 1, 1, KeplerTraceTag::FifoReleaseChannel);
-        (0u32, 0u8, device.object)
-    } else {
-        let class_cap = backend.class_capability(device.class_index);
-        let owner = backend.class_owner(device);
-        let owner_bit_index = backend.object_bit_index(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
-        if backend.device_log_predicate(device) {
-            backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoReleaseChannel);
-            let obj = backend.class_owner(device);
-            backend.trace_release(device, 0);
-            (mask, 1u8, obj)
-        } else {
-            backend.trace_marker(device, 0, 1, 1, KeplerTraceTag::FifoReleaseChannel);
-            (mask, 0u8, device.object)
-        }
-    };
+    let ClassWalkSetup {
+        mask,
+        loop_mode,
+        mut obj,
+    } = setup_class_walk(backend, device, KeplerTraceTag::FifoReleaseChannel, 1);
     let mut iter_cursor: u32 = 0;
 
     loop {
-        let mut proceed = true;
-        if mask != 0 && !backend.object_dynamic_active(obj) && !backend.object_flag_ab3(obj) {
-            proceed = false;
-        }
-        if proceed {
+        if object_is_eligible(backend, mask, obj) {
             let _ = backend.object_control(obj);
             if !channel.flag_668 {
                 let index = backend.object_index(obj) as usize;
-                if channel.mem_628[index] != 0 {
-                    let handle = channel.mem_628[index];
-                    backend.channel_mem_unmap(handle);
-                    backend.channel_mem_release(handle);
-                    channel.mem_628[index] = 0;
-                }
+                release_mapped_handle(backend, &mut channel.mem_628[index]);
             }
             let index = backend.object_index(obj) as usize;
             if let Some(slot) = channel.channel_mem[index].as_mut() {
-                if slot.mapping != 0 {
-                    let handle = slot.mapping;
-                    backend.channel_mem_unmap(handle);
-                    backend.channel_mem_release(handle);
-                    slot.mapping = 0;
-                }
-                if slot.backing != 0 {
-                    let handle = slot.backing;
-                    backend.channel_mem_unmap(handle);
-                    backend.channel_mem_release(handle);
-                    slot.backing = 0;
-                }
+                release_mapped_handle(backend, &mut slot.mapping);
+                release_mapped_handle(backend, &mut slot.backing);
             }
             let index = backend.object_index(obj) as usize;
             if channel.mem_5e8[index] != 0 {
@@ -961,6 +1013,16 @@ pub fn fifo_channel_destroy_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>
 /// calls slot `0x988` for channels whose `+0x790[devidx] & 4` flag is set.
 /// The return value is the initial class capability in the non-sentinel path
 /// unless a slot `0x988` call overwrote it; sentinel path starts at zero.
+///
+/// 470 divergence from the five sibling bodies: `_nv020715rm` always logs
+/// marker `(1, 1, 1)` and starts the walk at `_nv023587rm(dev)` followed by
+/// `_nv023635rm(dev, 0)` when `class_index != 0x20`, regardless of
+/// `_nv023551rm`; the predicate result is stored only in `[rbp+0xc]`
+/// (`3cc9f4..3cca1d`) and gates the trailing `_nv023635rm(dev, 1)` after the
+/// walk (`3cc8b8..3cc8cd`). The walk always advances through
+/// `_nv023586rm(mask, &iter)` (`3cc8a0..3cc8b2`), independent of that
+/// predicate. This module preserves that exact control flow rather than
+/// sharing the sibling setup helper.
 pub fn fifo_release_channel_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     backend: &mut B,
     device: &KeplerDeviceState,
@@ -987,14 +1049,17 @@ pub fn fifo_release_channel_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
         }
     }
 
+    // Divergence documented in the function comment above: 470 `_nv020715rm`
+    // stores `_nv023551rm` via `setne` into `[rbp+0xc]` (`3cca07..3cca1a`),
+    // always passes esi=1, edx=1, ecx=1 to `_nv023631rm`
+    // (`3cc9fb..3cca1d`), unconditionally sets `r15 = _nv023587rm(dev)` and
+    // calls `_nv023635rm(dev, 0)` (`3cca22..3cca32`), and only tests
+    // `[rbp+0xc]` for the trailing release (`3cc8b8..3cc8cd`).
     let (mut status, mask, loop_mode, mut obj) = if device.class_index == 0x20 {
         backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoCommitEngineContext);
         (0u32, 0u32, 0u8, device.object)
     } else {
-        let class_cap = backend.class_capability(device.class_index);
-        let owner = backend.class_owner(device);
-        let owner_bit_index = backend.object_bit_index(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
+        let (class_cap, mask) = class_walk_mask(backend, device);
         let loop_mode = u8::from(backend.device_log_predicate(device));
         backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoCommitEngineContext);
         let obj = backend.class_owner(device);
@@ -1004,11 +1069,7 @@ pub fn fifo_release_channel_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     let mut iter_cursor: u32 = 0;
 
     loop {
-        let mut proceed = true;
-        if mask != 0 && !backend.object_dynamic_active(obj) && !backend.object_flag_ab3(obj) {
-            proceed = false;
-        }
-        if proceed {
+        if object_is_eligible(backend, mask, obj) {
             let object_control = backend.object_control(obj);
             let index = backend.object_index(obj) as usize;
             if channel.flags_790[index] & 4 != 0 {
@@ -1026,18 +1087,15 @@ pub fn fifo_release_channel_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
             }
         }
 
-        if loop_mode == 0 {
-            break;
-        }
         match next_class_object(backend, mask, &mut iter_cursor) {
             Some(next) => obj = next,
-            None => {
-                backend.trace_release(device, 1);
-                break;
-            }
+            None => break,
         }
     }
 
+    if loop_mode != 0 {
+        backend.trace_release(device, 1);
+    }
     backend.trace_marker(device, 1, 1, 0, KeplerTraceTag::FifoCommitEngineContext);
     NvStatus(status)
 }
@@ -1066,32 +1124,15 @@ pub fn fifo_channel_hw_state_alloc_gk104<B: KeplerChannelLifecycleBackend + ?Siz
         }
     }
 
-    let (mask, loop_mode, mut obj) = if device.class_index == 0x20 {
-        backend.trace_marker(device, 0, 1, 1, KeplerTraceTag::FifoChannelAllocMem);
-        (0u32, 0u8, device.object)
-    } else {
-        let class_cap = backend.class_capability(device.class_index);
-        let owner = backend.class_owner(device);
-        let owner_bit_index = backend.object_bit_index(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
-        if backend.device_log_predicate(device) {
-            backend.trace_marker(device, 1, 1, 1, KeplerTraceTag::FifoChannelAllocMem);
-            let obj = backend.class_owner(device);
-            backend.trace_release(device, 0);
-            (mask, 1u8, obj)
-        } else {
-            backend.trace_marker(device, 0, 1, 1, KeplerTraceTag::FifoChannelAllocMem);
-            (mask, 0u8, device.object)
-        }
-    };
+    let ClassWalkSetup {
+        mask,
+        loop_mode,
+        mut obj,
+    } = setup_class_walk(backend, device, KeplerTraceTag::FifoChannelAllocMem, 1);
     let mut iter_cursor: u32 = 0;
 
     loop {
-        let mut proceed = true;
-        if mask != 0 && !backend.object_dynamic_active(obj) && !backend.object_flag_ab3(obj) {
-            proceed = false;
-        }
-        if proceed {
+        if object_is_eligible(backend, mask, obj) {
             if let Some(refs) = hw_state.as_deref_mut() {
                 let index = backend.object_index(obj) as usize;
                 refs.refs[index].refcount = refs.refs[index].refcount.wrapping_add(1);
@@ -1128,33 +1169,16 @@ pub fn fifo_set_channel_in_use_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     flag5: u8,
     flag6: u8,
 ) -> NvStatus {
-    let (mask, loop_mode, mut obj) = if device.class_index == 0x20 {
-        backend.trace_marker(device, 0, 0, 1, KeplerTraceTag::Space);
-        (0u32, 0u8, device.object)
-    } else {
-        let class_cap = backend.class_capability(device.class_index);
-        let owner = backend.class_owner(device);
-        let owner_bit_index = backend.object_bit_index(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
-        if backend.device_log_predicate(device) {
-            backend.trace_marker(device, 1, 0, 1, KeplerTraceTag::Space);
-            let obj = backend.class_owner(device);
-            backend.trace_release(device, 0);
-            (mask, 1u8, obj)
-        } else {
-            backend.trace_marker(device, 0, 0, 1, KeplerTraceTag::Space);
-            (mask, 0u8, device.object)
-        }
-    };
+    let ClassWalkSetup {
+        mask,
+        loop_mode,
+        mut obj,
+    } = setup_class_walk(backend, device, KeplerTraceTag::Space, 0);
     let mut iter_cursor: u32 = 0;
 
     let mut status = CHANNEL_IN_USE_INITIAL_STATUS;
     loop {
-        let mut proceed = true;
-        if mask != 0 && !backend.object_dynamic_active(obj) && !backend.object_flag_ab3(obj) {
-            proceed = false;
-        }
-        if proceed {
+        if object_is_eligible(backend, mask, obj) {
             let object_control = backend.object_control(obj);
             let call_status =
                 backend.channel_in_use_core(obj, object_control, array, count, flag5, flag6);
@@ -1196,33 +1220,16 @@ pub fn fifo_unpark_channel_from_engine_gk104<B: KeplerChannelLifecycleBackend + 
     engine: u32,
     mut channel: Option<&mut KeplerChannelState>,
 ) -> NvStatus {
-    let (mask, loop_mode, mut obj) = if device.class_index == 0x20 {
-        backend.trace_marker(device, 0, 0, 1, KeplerTraceTag::RecognizedAccessType);
-        (0u32, 0u8, device.object)
-    } else {
-        let class_cap = backend.class_capability(device.class_index);
-        let owner = backend.class_owner(device);
-        let owner_bit_index = backend.object_bit_index(owner);
-        let mask = (0xffff_fffeu32.rotate_left(owner_bit_index)) & class_cap;
-        if backend.device_log_predicate(device) {
-            backend.trace_marker(device, 1, 0, 1, KeplerTraceTag::RecognizedAccessType);
-            let obj = backend.class_owner(device);
-            backend.trace_release(device, 0);
-            (mask, 1u8, obj)
-        } else {
-            backend.trace_marker(device, 0, 0, 1, KeplerTraceTag::RecognizedAccessType);
-            (mask, 0u8, device.object)
-        }
-    };
+    let ClassWalkSetup {
+        mask,
+        loop_mode,
+        mut obj,
+    } = setup_class_walk(backend, device, KeplerTraceTag::RecognizedAccessType, 0);
     let mut iter_cursor: u32 = 0;
 
     let mut status = NvStatus::OK;
     loop {
-        let mut proceed = true;
-        if mask != 0 && !backend.object_dynamic_active(obj) && !backend.object_flag_ab3(obj) {
-            proceed = false;
-        }
-        if proceed {
+        if object_is_eligible(backend, mask, obj) {
             let object_control = backend.object_control(obj);
             let mut flags_out: u32 = 0;
             let unpark_status = backend.hal_slot_0xa48(object_control, obj, engine, &mut flags_out);
@@ -3051,5 +3058,110 @@ mod tests {
                 marker(1, 0, 0, KeplerTraceTag::RecognizedAccessType),
             ]
         );
+    }
+
+    #[test]
+    fn release_channel_predicate_false_walks_owner_and_continues_mask() {
+        // Reviewer scenario: predicate false, owner index 1 with flag clear,
+        // device index 0 with flag 4 set. 470 walks the owner and skips 0x988.
+        let dev = device(5);
+        let ctl = control();
+        let mut channel = KeplerChannelState::new();
+        channel.flags_790[0] = 4;
+        let mut rec = Recorder::new();
+        rec.class_cap = 0x10;
+        rec.owner = KeplerObjRef(0x12);
+        rec.owner_bit_index = 0; // mask = 0x10 (bit 4)
+        rec.predicate = false;
+        rec.indices = vec![(device_ref(), 0), (KeplerObjRef(0x12), 1)];
+        assert_eq!(
+            fifo_release_channel_gk104(&mut rec, &dev, &ctl, &mut channel),
+            NvStatus(0x10)
+        );
+        let expected = vec![
+            Call::ClassCap(5),
+            Call::ClassOwner,
+            Call::ObjCap(KeplerObjRef(0x12)),
+            Call::Predicate,
+            marker(1, 1, 1, KeplerTraceTag::FifoCommitEngineContext),
+            Call::ClassOwner,
+            release(0),
+            Call::DynamicActive(KeplerObjRef(0x12)),
+            Call::ObjectControl(KeplerObjRef(0x12)),
+            Call::ObjectIndex(KeplerObjRef(0x12)),
+            Call::ObjectForBit(4),
+            marker(1, 1, 0, KeplerTraceTag::FifoCommitEngineContext),
+        ];
+        assert_eq!(rec.calls, expected);
+        assert!(!rec.calls.contains(&Call::S988));
+        assert!(!rec.calls.contains(&Call::ObjectIndex(device_ref())));
+        assert!(!rec.calls.contains(&release(1)));
+
+        // Predicate false still advances the mask walk to the next class bit.
+        let mut channel = KeplerChannelState::new();
+        channel.flags_790[0] = 4;
+        let mut rec = Recorder::new();
+        rec.class_cap = 0x10;
+        rec.owner = KeplerObjRef(0x12);
+        rec.owner_bit_index = 0;
+        rec.predicate = false;
+        rec.objects = vec![(4, device_ref())];
+        rec.indices = vec![(device_ref(), 0), (KeplerObjRef(0x12), 1)];
+        rec.s988_status = NvStatus(0x21);
+        assert_eq!(
+            fifo_release_channel_gk104(&mut rec, &dev, &ctl, &mut channel),
+            NvStatus(0x21)
+        );
+        assert!(rec.calls.contains(&Call::ObjectForBit(4)));
+        assert!(rec.calls.contains(&Call::S988));
+        assert!(rec.calls.contains(&Call::ObjectControl(device_ref())));
+        assert!(rec.calls.contains(&Call::ObjectIndex(device_ref())));
+        assert!(!rec.calls.contains(&release(1)));
+        assert_eq!(
+            rec.calls[rec.calls.len() - 1],
+            marker(1, 1, 0, KeplerTraceTag::FifoCommitEngineContext)
+        );
+    }
+
+    #[test]
+    fn alloc_mem_second_extend_failure_is_exact_and_skips_slot_8a0() {
+        let dev = device(0x20);
+        let ctl = control();
+        let mut channel = KeplerChannelState::new();
+        channel.channel_mem[0] = Some(KeplerChannelMem::zeroed());
+        channel.field_594 = 3;
+        let mut rec = Recorder::new();
+        rec.indices = vec![(device_ref(), 0)];
+        rec.s930 = 0x111;
+        rec.list_values = vec![(0, 0x5555)];
+        rec.mem_extend_write = Some(0x4000);
+        rec.fail_at = Some(20);
+        rec.fail_status = NvStatus(0x51);
+        assert_eq!(
+            fifo_channel_alloc_mem_gk104(&mut rec, &dev, &ctl, 0, Some(&mut channel)),
+            NvStatus(0x51)
+        );
+        assert_eq!(rec.calls.len(), 26);
+        let expected_tail = vec![
+            Call::MemExtend {
+                old: 0,
+                backing: 0x5555,
+                obj: device_ref(),
+                offset: 0x333,
+                size: 0x111,
+            },
+            log(0x0ba80000, 0, 0, 0),
+            marker(0, 1, 0, KeplerTraceTag::FifoChannelDestroyMem),
+            Call::ObjectControl(device_ref()),
+            log(0x0bc70000, 0, 0, 0),
+            log(0x0bd10000, 0, 0, 0),
+        ];
+        assert_eq!(
+            &rec.calls[rec.calls.len() - expected_tail.len()..],
+            expected_tail.as_slice()
+        );
+        assert!(!rec.calls.contains(&Call::S8a0));
+        assert_eq!(channel.mem_628[0], 0x4000);
+        assert_eq!(channel.channel_mem[0].unwrap().mapping, 0x4000);
     }
 }
