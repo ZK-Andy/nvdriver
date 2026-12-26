@@ -538,14 +538,15 @@ def extract_override_branches(
         for r in out
     ), "GK104 0x960 expected local gate candidate _nv020860rm"
     for slot, sym, installer in MAIN_HAL_ANCHORS:
-        assert any(
+        if not any(
             r["slot"] == slot
             and r["symbol"] == sym
             and r["installer"] == installer
             and r["object"] == "ChipMain"
             and (r["chip_bits"] & gk104_bit)
             for r in out
-        ), f"missing chip main-HAL anchor {slot:#x} -> {sym} ({installer})"
+        ):
+            raise ValueError(f"missing chip main-HAL anchor {slot:#x} -> {sym} ({installer})")
     for slot, sym in (
         (0x7F8, "_nv014062rm"),
         (0x888, "_nv005034rm"),
@@ -554,10 +555,11 @@ def extract_override_branches(
         (0x5E8, "_nv013905rm"),
         (0x618, "_nv013978rm"),
     ):
-        assert any(
+        if not any(
             r["slot"] == slot and r["symbol"] == sym and r["object"] != "ChipMain"
             for r in out
-        ), f"expected retained non-main-HAL candidate {slot:#x} -> {sym}"
+        ):
+            raise ValueError(f"expected retained non-main-HAL candidate {slot:#x} -> {sym}")
     return out
 
 
